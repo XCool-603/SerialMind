@@ -1,5 +1,5 @@
 import { applyOrder, bigEndianBytes, bitsOf, readBigEndian, undoOrder } from "./bytes";
-import { computeChecksum, checksumSize as checksumSizeOf } from "./crc";
+import { CHECKSUM_ALGORITHMS, computeChecksum, checksumSize as checksumSizeOf } from "./crc";
 import { evalExpr } from "./expr";
 import { messageLength, type PdlField, type PdlMessage, type PdlProtocol } from "./pdl";
 
@@ -146,6 +146,60 @@ function hexToBytes(hex?: string): number[] {
   return out;
 }
 
+/** 解析多选（位掩码）或单选枚举匹配的标签列表 */
+export function decodeEnumLabels(
+  value: number,
+  enumMap?: Record<number, string>,
+  enumMulti?: boolean,
+): { labels: string[]; unknownMask: number } {
+  if (!enumMap) return { labels: [], unknownMask: value };
+  if (enumMulti) {
+    if (value === 0) {
+      return enumMap[0] ? { labels: [enumMap[0]], unknownMask: 0 } : { labels: [], unknownMask: 0 };
+    }
+    const keys = Object.keys(enumMap)
+      .map(Number)
+      .filter((k) => Number.isFinite(k) && k > 0)
+      .sort((a, b) => a - b);
+    const labels: string[] = [];
+    let covered = 0;
+    for (const k of keys) {
+      if ((value & k) === k && (covered & k) !== k) {
+        labels.push(enumMap[k]);
+        covered |= k;
+      }
+    }
+    return { labels, unknownMask: value & ~covered };
+  }
+  const exact = enumMap[value];
+  return exact ? { labels: [exact], unknownMask: 0 } : { labels: [], unknownMask: value };
+}
+
+/** 格式化枚举显示：单选显示 "01 名称"，多选显示 "03 [名称1 + 名称2]" */
+export function formatEnumValue(
+  value: number,
+  enumMap?: Record<number, string>,
+  enumMulti?: boolean,
+  size = 1,
+  base: "hex" | "dec" = "hex",
+): string {
+  const numStr =
+    base === "hex"
+      ? value.toString(16).toUpperCase().padStart(Math.max(2, size * 2), "0")
+      : String(value);
+  if (!enumMap || Object.keys(enumMap).length === 0) return numStr;
+  const { labels, unknownMask } = decodeEnumLabels(value, enumMap, enumMulti);
+  if (enumMulti) {
+    if (value === 0 && labels.length === 0) return `${numStr} (未选)`;
+    const parts = [...labels];
+    if (unknownMask > 0) {
+      parts.push(`0x${unknownMask.toString(16).toUpperCase()}`);
+    }
+    return parts.length > 0 ? `${numStr} [${parts.join(" + ")}]` : numStr;
+  }
+  return labels.length > 0 ? `${numStr} ${labels[0]}` : numStr;
+}
+
 function decodeOne(f: PdlField, bytes: number[], offset: number, size: number): DecodedField {
   const wire = bytes.slice(offset, offset + size);
   // 固定字节字段：显示 HEX，并逐字节校验
@@ -201,13 +255,12 @@ function decodeOne(f: PdlField, bytes: number[], offset: number, size: number): 
   }
 
   let display: string;
-  const enumLabel = f.enumMap?.[Number(value)];
-  if (f.valueFormat === "hex" && typeof value === "number") {
-    // 十六进制显示（如 len = 0A）
+  const hasEnum = typeof value === "number" && !!f.enumMap && Object.keys(f.enumMap).length > 0;
+  const enumDecoded = hasEnum ? decodeEnumLabels(Number(value), f.enumMap, f.enumMulti) : null;
+  if (hasEnum && (enumDecoded!.labels.length > 0 || f.enumMulti || f.type === "enum")) {
+    display = formatEnumValue(Number(value), f.enumMap, f.enumMulti, size, f.valueFormat ?? "hex");
+  } else if (f.valueFormat === "hex" && typeof value === "number") {
     display = value.toString(16).toUpperCase().padStart(Math.max(2, size * 2), "0");
-  } else if (enumLabel) {
-    // 任何数值字段只要配了枚举，就显示「值 名称」
-    display = `${Number(value).toString(16).padStart(2, "0").toUpperCase()} ${enumLabel}`;
   } else if (f.type === "enum") {
     display = String(value);
   } else if (f.type === "bool") {
@@ -467,14 +520,8 @@ export function detectChecksum(proto: PdlProtocol, sample: number[]): { alg: str
   const crcResolved = crcField ? layout.find((l) => l.field.id === crcField.id) : undefined;
   if (!crcField || !crcResolved) return [];
   const wire = sample.slice(crcResolved.offset, crcResolved.offset + crcResolved.size);
-  const actual = readBigEndian(undoOrder(wire, crcField.byteOrder ?? "BADC"), false);
-  const algs: Array<"CRC16/MODBUS" | "CRC16/CCITT" | "CRC16/XMODEM" | "SUM8" | "XOR8" | "LRC"> = [
-    "CRC16/MODBUS",
-    "CRC16/CCITT",
-    "CRC16/XMODEM",
-    "SUM8",
-    "XOR8",
-    "LRC",
-  ];
-  return algs.map((alg) => ({ alg, ok: computeChecksum(alg, sample.slice(proto.checksum.from, crcResolved.offset)) === actual }));
+  const actual = readBigEndian(undoOrder(wire, crcField.byteOrder ?? (crcResolved.size > 1 ? "BADC" : "ABCD")), false);
+  const body = sample.slice(proto.checksum.from, crcResolved.offset);
+  const algs = CHECKSUM_ALGORITHMS.filter((a) => checksumSizeOf(a) === crcResolved.size);
+  return algs.map((alg) => ({ alg, ok: computeChecksum(alg, body) === actual }));
 }

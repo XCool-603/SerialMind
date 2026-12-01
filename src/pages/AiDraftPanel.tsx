@@ -62,10 +62,10 @@ export function AiDraftPanel() {
 
   const [mode, setMode] = useState<AiMode>("case");
 
-  // Esc 关闭面板（和点遮罩一致），避免看起来「关不掉」
+  // Esc 关闭面板（仅在面板打开时响应，避免在其它界面按 Esc 意外弹出）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && useStore.getState().aiOpen) {
         e.stopPropagation();
         useStore.getState().toggleAi();
       }
@@ -133,12 +133,12 @@ export function AiDraftPanel() {
 
   const runProtocolRemote = async () => {
     setErr("");
-    setProgress(`正在请求 ${resolveChatUrl(cfg.baseUrl)} …（最多 60 秒，失败会自动回退本地抽取）`);
     if (!cfg.apiKey.trim()) {
       setErr("未配置 API Key：可在下方「DeepSeek 模型设置」中填写，或使用本地确定性抽取");
       setShowCfg(true);
       return;
     }
+    setProgress(`正在请求 ${resolveChatUrl(cfg.baseUrl)} …（最多 60 秒，失败会自动回退本地抽取）`);
     setBusy(true);
     try {
       saveAiConfig(cfg);
@@ -223,10 +223,9 @@ export function AiDraftPanel() {
     if (!caseDraft) return;
     const caseName = caseDraft.name || "AI 编排自动化用例";
     createCase(caseName);
-    // 从 store 读出刚创建的用例 ID
-    const latestCase = useStore.getState().cases.find((c) => c.name === caseName) ?? useStore.getState().cases[0];
-    if (latestCase) {
-      updateCase(latestCase.id, {
+    const createdId = useStore.getState().activeCaseId;
+    if (createdId) {
+      updateCase(createdId, {
         intervalMs: caseDraft.intervalMs,
         repeat: caseDraft.repeat,
         actions: caseDraft.actions.map((act, i) => ({
@@ -242,7 +241,7 @@ export function AiDraftPanel() {
           })),
         })),
       });
-      setActiveCase(latestCase.id);
+      setActiveCase(createdId);
     }
     setCaseDraft(null);
     toggleAi();
@@ -287,16 +286,17 @@ export function AiDraftPanel() {
 
   const applyProduct = () => {
     if (!productDraft) return;
-    // 1. 创建产品
+    // 1. 创建工作区
     createProduct(productDraft.productName);
-    const newProd = useStore.getState().products.find((p) => p.name === productDraft.productName);
-    if (!newProd) return;
+    const newProdId = useStore.getState().activeProductId;
+    if (!newProdId) return;
 
-    // 2. 为产品创建协议
+    // 2. 为工作区创建协议
     const createdProtoIds: string[] = [];
     productDraft.protocols.forEach((proto) => {
       createProtocol(proto.name);
-      const curr = useStore.getState().protocols.find((p) => p.name === proto.name && p.productId === newProd.id);
+      const currId = useStore.getState().activeProtocolId;
+      const curr = useStore.getState().protocols.find((p) => p.id === currId);
       if (curr) {
         createdProtoIds.push(curr.id);
         updateProtocol(curr.id, {
@@ -307,11 +307,11 @@ export function AiDraftPanel() {
       }
     });
 
-    // 3. 为产品创建自动化用例
+    // 3. 为工作区创建自动化用例
     createCase(productDraft.caseName);
-    const cItem = useStore.getState().cases.find((c) => c.name === productDraft.caseName);
-    if (cItem) {
-      updateCase(cItem.id, {
+    const cId = useStore.getState().activeCaseId;
+    if (cId) {
+      updateCase(cId, {
         intervalMs: 1000,
         repeat: 100,
         actions: productDraft.caseActions.map((ca, idx) => {
@@ -327,7 +327,7 @@ export function AiDraftPanel() {
           };
         }),
       });
-      setActiveCase(cItem.id);
+      setActiveCase(cId);
     }
 
     setProductDraft(null);
@@ -349,26 +349,26 @@ export function AiDraftPanel() {
           <div style={{ display: "flex", gap: 4, background: "var(--bg-panel-3)", padding: 3, borderRadius: 6, marginLeft: 12 }}>
             <button
               className={mode === "case" ? "chip active" : "chip"}
-              style={{ height: 22, fontSize: 11, background: mode === "case" ? "var(--purple)" : "transparent", color: "#fff" }}
+              style={{ height: 22, fontSize: 11, background: mode === "case" ? "var(--purple)" : "transparent", color: mode === "case" ? "#fff" : "var(--t2)" }}
               onClick={() => setMode("case")}
             >
-              <Icon cp={IC.useCase} size={11} color="#fff" />
+              <Icon cp={IC.useCase} size={11} color={mode === "case" ? "#fff" : "var(--t2)"} />
               <span>智能编排自动化用例</span>
             </button>
             <button
               className={mode === "protocol" ? "chip active" : "chip"}
-              style={{ height: 22, fontSize: 11, background: mode === "protocol" ? "var(--purple)" : "transparent", color: "#fff" }}
+              style={{ height: 22, fontSize: 11, background: mode === "protocol" ? "var(--purple)" : "transparent", color: mode === "protocol" ? "#fff" : "var(--t2)" }}
               onClick={() => setMode("protocol")}
             >
-              <Icon cp={IC.protocolDoc} size={11} color="#fff" />
+              <Icon cp={IC.protocolDoc} size={11} color={mode === "protocol" ? "#fff" : "var(--t2)"} />
               <span>智能生成通信协议</span>
             </button>
             <button
               className={mode === "product" ? "chip active" : "chip"}
-              style={{ height: 22, fontSize: 11, background: mode === "product" ? "var(--purple)" : "transparent", color: "#fff" }}
+              style={{ height: 22, fontSize: 11, background: mode === "product" ? "var(--purple)" : "transparent", color: mode === "product" ? "#fff" : "var(--t2)" }}
               onClick={() => setMode("product")}
             >
-              <Icon cp={IC.product} size={11} color="#fff" />
+              <Icon cp={IC.product} size={11} color={mode === "product" ? "#fff" : "var(--t2)"} />
               <span>智能架构整套产品</span>
             </button>
           </div>
@@ -413,7 +413,7 @@ export function AiDraftPanel() {
                   </button>
                   <button
                     className="btn"
-                    style={{ background: "rgba(168,85,247,0.2)", borderColor: "var(--purple)", color: "#fff" }}
+                    style={{ background: "var(--bg-purple-2)", borderColor: "var(--purple)", color: "var(--purple)", fontWeight: 600 }}
                     onClick={() => void runCaseRemote()}
                     disabled={busy}
                   >
@@ -478,13 +478,13 @@ export function AiDraftPanel() {
                 <div className="ai-scroll">
                   {caseDraft ? (
                     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <div className="ai-hint" style={{ color: "var(--t2)", background: "rgba(0,0,0,0.2)", padding: 8, borderRadius: 6 }}>
+                      <div className="ai-hint" style={{ color: "var(--t2)", background: "var(--bg-panel-2)", padding: 8, borderRadius: 6 }}>
                         💡 {caseDraft.explanation}
                       </div>
                       <div style={{ fontSize: 11, fontWeight: 600, color: "var(--t1)", marginTop: 4 }}>
                         预计发包流水推演：
                       </div>
-                      <div style={{ padding: 8, background: "#090d14", borderRadius: 6, border: "1px dashed var(--line-2)", fontSize: 10, fontFamily: "var(--font-mono, monospace)" }}>
+                      <div style={{ padding: 8, background: "var(--bg-panel-2)", borderRadius: 6, border: "1px dashed var(--line-2)", fontSize: 10, fontFamily: "var(--font-mono, monospace)" }}>
                         <div style={{ color: "var(--t4)", marginBottom: 4 }}>// 第 1 轮发送</div>
                         {caseDraft.actions.map((act, idx) => (
                           <div key={idx} style={{ color: "var(--accent)", marginBottom: 2 }}>
@@ -536,7 +536,7 @@ export function AiDraftPanel() {
                   </button>
                   <button
                     className="btn"
-                    style={{ background: "rgba(168,85,247,0.2)", borderColor: "var(--purple)", color: "#fff" }}
+                    style={{ background: "var(--bg-purple-2)", borderColor: "var(--purple)", color: "var(--purple)", fontWeight: 600 }}
                     onClick={() => void runProtocolRemote()}
                     disabled={busy}
                   >
@@ -665,7 +665,7 @@ export function AiDraftPanel() {
                   </button>
                   <button
                     className="btn"
-                    style={{ background: "rgba(168,85,247,0.2)", borderColor: "var(--purple)", color: "#fff" }}
+                    style={{ background: "var(--bg-purple-2)", borderColor: "var(--purple)", color: "var(--purple)", fontWeight: 600 }}
                     onClick={() => void runProductRemote()}
                     disabled={busy}
                   >

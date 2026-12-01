@@ -18,6 +18,8 @@ export default function App() {
   const activeView = useStore((s) => s.activeView);
   const setView = useStore((s) => s.setView);
   const activeProtocolId = useStore((s) => s.activeProtocolId);
+  const sidebarOpen = useStore((s) => s.sidebarOpen);
+  const inspectorOpen = useStore((s) => s.inspectorOpen);
 
   useEffect(() => {
     const onHash = () => {
@@ -40,11 +42,11 @@ export default function App() {
       <TabBar />
       <QuickStart />
       <div className="main">
-        <Sidebar />
+        {sidebarOpen && <Sidebar />}
         {activeView === "terminal" && (
           <>
             <TerminalPage />
-            <Inspector />
+            {inspectorOpen && <Inspector />}
           </>
         )}
         {activeView === "protocol" && <ProtocolPage key={activeProtocolId} />}

@@ -696,6 +696,7 @@ async function runOnce(
     }
     const steps = vars.length ? applyRow(item, row).steps : item.steps;
     const tag = rounds === Infinity ? `[#${r + 1}] ` : rounds > 1 ? `[第${r + 1}轮] ` : "";
+    const roundStartFrameIndex = host.getFrames().length;
 
     // 多协议任务图形化下发（支持从用户添加的协议中选：心跳协议、车辆行走协议等）
     if (item.actions && item.actions.length > 0) {
@@ -804,7 +805,7 @@ async function runOnce(
     }
 
     const rctx: RunCtx = {
-      startFrameIndex: host.getFrames().length,
+      startFrameIndex: roundStartFrameIndex,
       linkOpen: ctx.linkOpen,
       vars: runtimeVars,
       depth: 0,

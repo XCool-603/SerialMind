@@ -9,13 +9,15 @@
 }
 
 .term-toolbar {
-  height: 40px;
+  min-height: 38px;
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 0 12px;
+  gap: 6px;
+  padding: 4px 12px;
   background: var(--bg-app);
+  border-bottom: 1px solid var(--line-3);
 }
 .chip {
   height: 24px;
@@ -151,10 +153,10 @@
 
 /* 错误行 */
 .msg-row.error {
-  background: rgba(42, 21, 24, 0.55);
+  background: var(--bg-red);
 }
 .msg-row.error:hover {
-  background: rgba(52, 25, 28, 0.75);
+  background: #fee2e2;
 }
 .err-banner {
   display: flex;
@@ -162,7 +164,7 @@
   gap: 10px;
   height: 20px;
   padding: 0 16px 0 111px;
-  background: rgba(42, 21, 24, 0.55);
+  background: var(--bg-red);
   font-size: 10px;
 }
 .err-banner .title {
@@ -170,7 +172,7 @@
   font-weight: 500;
 }
 .err-banner .detail {
-  color: #b0767a;
+  color: #b91c1c;
 }
 
 /* 用例 banner */
@@ -191,7 +193,8 @@
   align-items: center;
   gap: 12px;
   padding: 6px 16px;
-  background: #0b1017;
+  background: var(--bg-panel-2);
+  border-bottom: 1px solid var(--line-3);
 }
 .field-row .indent {
   width: 87px;
@@ -347,7 +350,7 @@
   flex: none;
 }
 .type-badge.enum {
-  background: #2a1f3d;
+  background: var(--bg-purple);
   color: var(--purple);
 }
 .type-badge.crc {
@@ -606,7 +609,7 @@
   margin-left: auto;
 }
 .insp-field.bad {
-  background: rgba(42, 21, 24, 0.6);
+  background: var(--bg-red);
 }
 .insp-field .err {
   color: var(--red);
@@ -661,54 +664,62 @@
   color: var(--t2);
 }
 
-/* ===== SSCom 模式：流式终端视图 ===== */
+/* ===== SSCom 模式：流式终端视图（白蓝清爽底色） ===== */
 .stream-console {
   flex: 1;
   overflow-y: auto;
   min-height: 0;
-  padding: 8px 12px;
+  padding: 10px 14px;
   font-family: var(--font-mono, "JetBrains Mono", Consolas, "Courier New", monospace);
-  font-size: 11px;
-  line-height: 1.5;
-  background: #0d1117;
-  color: #c9d1d9;
+  font-size: 12px;
+  line-height: 1.55;
+  background: #ffffff;
+  color: var(--t1);
   user-select: text;
 }
 .stream-line {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  padding: 1px 0;
+  padding: 2px 6px;
+  border-radius: 4px;
   word-break: break-all;
   white-space: pre-wrap;
+  cursor: pointer;
+}
+.stream-line:hover {
+  background: var(--bg-row-hover);
+}
+.stream-line.selected {
+  background: var(--bg-blue);
 }
 .stream-line.rx {
-  color: #7ee787;
+  color: #14532d;
 }
 .stream-line.tx {
-  color: #79c0ff;
+  color: #1e40af;
 }
 .stream-time {
   flex: none;
-  color: #8b949e;
+  color: var(--t3);
   font-size: 10px;
 }
 .stream-badge {
   flex: none;
-  padding: 0 4px;
+  padding: 0 5px;
   border-radius: 3px;
   font-size: 9px;
   font-weight: bold;
 }
 .stream-badge.rx {
-  background: rgba(46, 160, 67, 0.2);
-  color: #3fb950;
-  border: 1px solid rgba(46, 160, 67, 0.4);
+  background: var(--bg-green);
+  color: var(--green);
+  border: 1px solid rgba(22, 163, 74, 0.35);
 }
 .stream-badge.tx {
-  background: rgba(56, 139, 253, 0.15);
-  color: #58a6ff;
-  border: 1px solid rgba(56, 139, 253, 0.3);
+  background: var(--bg-blue);
+  color: var(--accent);
+  border: 1px solid rgba(37, 99, 235, 0.35);
 }
 .stream-text {
   flex: 1;
@@ -716,8 +727,8 @@
 
 /* ===== SSCom 多条快捷指令面板 ===== */
 .quick-panel {
-  border-top: 1px solid var(--line-1);
-  background: var(--bg-panel-1, #13171f);
+  border-top: 1px solid var(--line-2);
+  background: var(--bg-panel-2);
   display: flex;
   flex-direction: column;
   max-height: 260px;
@@ -730,8 +741,8 @@
   align-items: center;
   gap: 10px;
   padding: 0 12px;
-  background: var(--bg-panel-2, #181d27);
-  border-bottom: 1px solid var(--line-1);
+  background: var(--bg-panel-3);
+  border-bottom: 1px solid var(--line);
   font-size: 11px;
 }
 .quick-panel-title {
@@ -753,12 +764,13 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 4px;
+  padding: 3px 6px;
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.02);
+  background: var(--bg-panel);
+  border: 1px solid var(--line-3);
 }
 .quick-row.active-loop {
-  background: rgba(56, 139, 253, 0.18);
+  background: var(--bg-blue);
   border-left: 2px solid var(--accent);
 }
 .quick-mode-btn {
@@ -775,13 +787,14 @@
   justify-content: center;
 }
 .quick-mode-btn.hex {
-  color: #e5c07b;
-  border-color: rgba(229, 192, 123, 0.4);
+  color: var(--accent);
+  background: var(--bg-blue);
+  border-color: rgba(37, 99, 235, 0.35);
 }
 .quick-input-content {
   flex: 2;
   height: 22px;
-  background: #090d14;
+  background: var(--bg-app);
   border: 1px solid var(--line-2);
   border-radius: 4px;
   padding: 0 6px;
@@ -792,12 +805,12 @@
 .quick-input-note {
   flex: 1;
   height: 22px;
-  background: #090d14;
+  background: var(--bg-app);
   border: 1px solid var(--line-2);
   border-radius: 4px;
   padding: 0 6px;
   font-size: 11px;
-  color: var(--t3);
+  color: var(--t2);
 }
 .quick-send-btn {
   height: 22px;

@@ -182,8 +182,8 @@ interface State {
   init: () => Promise<void>;
   refreshPorts: () => Promise<void>;
   connectPort: (port?: string, baud?: number) => Promise<void>;
-  /** 改串口参数（数据位/停止位/校验/流控），自动记住 */
-  setSerialParam: (patch: Partial<Pick<Connection, "dataBits" | "stopBits" | "parity" | "flowControl">>) => void;
+  /** 改串口参数（端口/波特率/数据位/停止位/校验/流控），自动记住 */
+  setSerialParam: (patch: Partial<Pick<Connection, "port" | "baud" | "dataBits" | "stopBits" | "parity" | "flowControl">>) => void;
   disconnectPort: () => Promise<void>;
   sendBytes: (bytes: number[], source?: Source) => Promise<void>;
   tickRules: () => void;
@@ -203,8 +203,8 @@ interface State {
   /** 请求停止正在跑的无循环用例 */
   stopRequested: boolean;
   requestStop: () => void;
-  /** 直接发送某个协议（用字段默认值组包） */
-  sendProtocol: (protoId: string) => Promise<void>;
+  /** 直接发送某个协议（用字段默认值组包，可指定报文 ID） */
+  sendProtocol: (protoId: string, messageId?: string) => Promise<void>;
   updateSubProduct: (id: string, patch: Partial<SubProductItem>) => void;
   deleteSubProduct: (id: string) => void;
   setActiveSubProduct: (id: string) => void;
@@ -237,6 +237,10 @@ interface State {
   clearRuns: () => void;
 
   setView: (v: ViewKey) => void;
+  sidebarOpen: boolean;
+  toggleSidebar: () => void;
+  inspectorOpen: boolean;
+  toggleInspector: () => void;
   setFilter: (f: "all" | Source) => void;
   setViewMode: (m: ViewMode) => void;
   setInspectorTab: (t: "fields" | "curve" | "rules") => void;
@@ -372,7 +376,7 @@ export const useStore = create<State>((set, get) => {
     isLinkOpen: () => get().connection.connected,
     autoChecksum: () => get().autoChecksum,
     shouldStop: () => get().stopRequested,
-    onStep: (_caseId, _i, res) => set((s) => ({ liveSteps: [...s.liveSteps, res] })),
+    onStep: (_caseId, _i, res) => set((s) => ({ liveSteps: [...s.liveSteps, res].slice(-500) })),
   };
 
   return {
@@ -380,7 +384,7 @@ export const useStore = create<State>((set, get) => {
     dbError: "",
     stopRequested: false,
     requestStop: () => set({ stopRequested: true, serialMsg: "正在停止…" }),
-    autoChecksum: true,
+    autoChecksum: false,
     setAutoChecksum: (v) => set({ autoChecksum: v }),
     checksumAlgorithm: "ADD8",
     setChecksumAlgorithm: (v) => set({ checksumAlgorithm: v }),
@@ -427,6 +431,8 @@ export const useStore = create<State>((set, get) => {
     filter: "all",
     viewMode: "hex",
     activeView: initialView(),
+    sidebarOpen: true,
+    inspectorOpen: true,
     inspectorTab: "fields",
     autoSend: false,
     aiLevel: "L1",
@@ -435,8 +441,8 @@ export const useStore = create<State>((set, get) => {
     rxCount: 0,
     txCount: 0,
     totalFrames: 0,
-    sendMode: "text",
-    sendNewline: true,
+    sendMode: "hex",
+    sendNewline: false,
     clearOnSend: false,
     periodSend: false,
     periodMs: 1000,
@@ -486,14 +492,32 @@ export const useStore = create<State>((set, get) => {
     init: async () => {
       try {
         await initDb();
+        void get().refreshPorts();
+
         if (isEmpty()) {
-          set({ dbStatus: "ready", serialMsg: "数据库已就绪 —— 先新建一个产品" });
+          const defId = uuid();
+          const defProd = { id: defId, name: "默认工作区" };
+          buckets[defId] = {
+            ...emptyBucket(),
+            suites: [
+              { id: uuid(), productId: defId, name: "冒烟", count: 0, desc: "带「冒烟」标签的用例", tag: "冒烟" },
+              { id: uuid(), productId: defId, name: "全量回归", count: 0, desc: "全部用例" },
+            ],
+          };
+          set({
+            dbStatus: "ready",
+            products: [defProd],
+            activeProductId: defId,
+            suites: buckets[defId].suites,
+            activeSuiteId: buckets[defId].suites[0]?.id ?? "",
+            serialMsg: "就绪 —— 可直接串口调试、新建协议或用例",
+          });
           return;
         }
         const w = loadWorkspace();
-        const products = w.products;
+        let products = w.products;
 
-        // 新版是扁平结构（协议 / 用例直接挂在工作空间），没有产品也要把数据装回来
+        // 兼容扁平结构（协议 / 用例直接挂在工作空间）
         const protocols: PdlProtocol[] = w.protocols.map((p) => {
           try {
             return { ...(JSON.parse(p.pdlJson) as PdlProtocol), productId: p.productId, subProductId: p.subProductId, version: p.version, name: p.name };
@@ -503,32 +527,50 @@ export const useStore = create<State>((set, get) => {
         });
 
         if (!products.length) {
+          const defId = uuid();
+          products = [{ id: defId, name: "默认工作区" }];
+          const fixedProtos = protocols.map((p) => ({ ...p, productId: p.productId || defId }));
+          const fixedCases = w.cases.map((c) => ({ ...c, productId: c.productId || defId }));
+          buckets[defId] = {
+            subProducts: w.subProducts,
+            roles: w.roles,
+            protocols: fixedProtos,
+            rules: w.rules,
+            cases: fixedCases,
+            suites: w.suites,
+          };
           set({
             dbStatus: "ready",
-            products: [],
-            protocols,
-            activeProtocolId: protocols[0]?.id ?? "",
+            products,
+            activeProductId: defId,
+            protocols: fixedProtos,
+            activeProtocolId: fixedProtos[0]?.id ?? "",
             subProducts: w.subProducts,
             activeSubProductId: w.subProducts[0]?.id ?? "",
             roles: w.roles,
             activeRoleId: w.roles[0]?.id ?? "",
-            cases: w.cases,
-            activeCaseId: w.cases[0]?.id ?? "",
+            cases: fixedCases,
+            activeCaseId: fixedCases[0]?.id ?? "",
             suites: w.suites,
             activeSuiteId: w.suites[0]?.id ?? "",
             runs: loadRuns(200),
-            serialMsg: `已载入：${protocols.length} 协议 · ${w.cases.length} 用例`,
+            serialMsg: `已载入：${fixedProtos.length} 协议 · ${fixedCases.length} 用例`,
           });
           return;
         }
         const activeProductId = products[0].id;
         for (const p of products) {
+          const isFirst = p.id === activeProductId;
           buckets[p.id] = {
             subProducts: w.subProducts.filter((x) => x.productId === p.id),
             roles: w.roles.filter((r) => w.subProducts.some((sp) => sp.id === r.subProductId && sp.productId === p.id)),
-            protocols: protocols.filter((x) => (x.productId ?? activeProductId) === p.id),
+            protocols: protocols.filter((x) => (x.productId || activeProductId) === p.id),
             rules: w.rules.filter((r) => w.subProducts.some((sp) => sp.id === r.subProductId && sp.productId === p.id)),
-            cases: w.cases.filter((c) => w.subProducts.some((sp) => sp.id === c.subProductId && sp.productId === p.id)),
+            cases: w.cases.filter((c) => {
+              if (c.productId) return c.productId === p.id;
+              const spHit = w.subProducts.find((sp) => sp.id === c.subProductId);
+              return spHit ? spHit.productId === p.id : isFirst;
+            }),
             suites: w.suites.filter((s) => s.productId === p.id),
           };
         }
@@ -554,7 +596,7 @@ export const useStore = create<State>((set, get) => {
           activeCaseId: b.cases[0]?.id ?? "",
           activeSuiteId: b.suites[0]?.id ?? "",
           runs: loadRuns(200),
-          serialMsg: `已载入：${products.length} 产品 · ${w.subProducts.length} 子产品 · ${w.roles.length} 角色 · ${w.cases.length} 用例`,
+          serialMsg: `已载入：${b.protocols.length} 协议 · ${b.cases.length} 用例`,
         });
       } catch (e) {
         set({ dbStatus: "error", serialMsg: `数据库初始化失败：${(e as Error).message}` });
@@ -620,7 +662,25 @@ export const useStore = create<State>((set, get) => {
         };
         const onBytes = (bytes: number[]) => {
           if (!splitter) return;
+          // 原始透传（未选协议）时字节直出，不卡 250ms 缓冲
+          if (host.getProtocol().id === "raw") {
+            emit(bytes);
+            return;
+          }
           for (const frame of splitter.push(bytes)) emit(frame);
+        };
+        const onClosed = () => {
+          stopFlushTimer();
+          splitter?.reset();
+          if (periodTimer) { clearInterval(periodTimer); periodTimer = null; }
+          if (loopQuickTimer) { clearInterval(loopQuickTimer); loopQuickTimer = null; }
+          set((st) => ({
+            connection: { ...st.connection, connected: false },
+            periodSend: false,
+            loopingQuick: false,
+            currentLoopIndex: -1,
+            serialMsg: "串口已断开",
+          }));
         };
         const name =
           targetPort === MOCK_PORT
@@ -635,6 +695,7 @@ export const useStore = create<State>((set, get) => {
                   flowControl: s.connection.flowControl,
                 },
                 onBytes,
+                onClosed,
               );
 
         // 定时分帧：静默间隔模式按间隔吐；其他模式若长时间分不出帧，原样吐出
@@ -645,6 +706,7 @@ export const useStore = create<State>((set, get) => {
           const stale = splitter.takeStale(250);
           if (stale) emit(stale, "未按协议分出帧，按原始字节显示");
         }, 15);
+        get().setSerialParam({ port: targetPort, baud: targetBaud });
         set((st) => ({
           connection: { ...st.connection, port: targetPort, baud: targetBaud, connected: true },
           serialMsg: `已连接 ${name} @ ${targetBaud}`,
@@ -668,11 +730,21 @@ export const useStore = create<State>((set, get) => {
         const c = { ...st.connection, ...patch };
         c.frame = `${c.dataBits}${c.parity === "odd" ? "O" : c.parity === "even" ? "E" : "N"}${c.stopBits}`;
         try {
-          localStorage.setItem("serialmind.serial", JSON.stringify({ baud: c.baud, dataBits: c.dataBits, stopBits: c.stopBits, parity: c.parity, flowControl: c.flowControl }));
+          localStorage.setItem(
+            "serialmind.serial",
+            JSON.stringify({
+              port: c.port,
+              baud: c.baud,
+              dataBits: c.dataBits,
+              stopBits: c.stopBits,
+              parity: c.parity,
+              flowControl: c.flowControl,
+            }),
+          );
         } catch {
           /* noop */
         }
-        return { connection: c, serialMsg: `串口参数 ${c.frame}` };
+        return { connection: c, serialMsg: `串口参数 ${c.baud} ${c.frame}` };
       });
     },
 
@@ -806,18 +878,6 @@ export const useStore = create<State>((set, get) => {
         rxCount: 0,
         txCount: 0,
         totalFrames: 0,
-    sendMode: "text",
-    sendNewline: true,
-    clearOnSend: false,
-    periodSend: false,
-    periodMs: 1000,
-    termViewMode: "stream",
-    showTimestamp: true,
-    autoScroll: true,
-    quickSends: loadQuickSends(),
-    loopingQuick: false,
-    loopIntervalMs: 200,
-    currentLoopIndex: -1,
         serialMsg: `已切换到「${s.products.find((p) => p.id === id)?.name ?? id}」`,
       });
     },
@@ -937,11 +997,11 @@ export const useStore = create<State>((set, get) => {
       scheduleSave();
     },
 
-    sendProtocol: async (protoId) => {
+    sendProtocol: async (protoId, messageId) => {
       const s = get();
       const proto = s.protocols.find((p) => p.id === protoId);
       if (!proto) return;
-      const m = proto.messages[0];
+      const m = (messageId ? proto.messages.find((x) => x.id === messageId) : null) ?? proto.messages[0];
       if (!m || !m.fields.length) {
         set({ serialMsg: `「${proto.name}」还没有字段，无法发送` });
         return;
@@ -949,7 +1009,7 @@ export const useStore = create<State>((set, get) => {
       try {
         const bytes = encodeMessage(proto, m, {});
         await s.sendBytes(bytes, "manual");
-        set({ serialMsg: `已发送「${proto.name}」${bytes.length} 字节` });
+        set({ serialMsg: `已发送「${proto.name} · ${m.name}」${bytes.length} 字节` });
       } catch (e) {
         set({ serialMsg: `组包失败：${(e as Error).message}` });
       }
@@ -1094,6 +1154,7 @@ export const useStore = create<State>((set, get) => {
       const roleId = s.roles.find((r) => r.subProductId === spId)?.id ?? "";
       const item: CaseItem = {
         id: uuid(),
+        productId: s.activeProductId,
         subProductId: spId,
         name,
         roleId,
@@ -1103,7 +1164,7 @@ export const useStore = create<State>((set, get) => {
         stepCount: 0,
         assertionCount: 0,
         steps: [],
-        yaml: `case: ${name}\nsubProduct: ${spId}\nsteps: []`,
+        yaml: `case: ${name}\nsteps: []`,
       };
       set({ cases: [...s.cases, item], activeCaseId: item.id, serialMsg: `已新建用例「${name}」` });
       scheduleSave();
@@ -1285,6 +1346,8 @@ export const useStore = create<State>((set, get) => {
     /* ---------- UI ---------- */
     // 兼容旧入口：setView("suite") 现在落到「测试 → 套件」
     setView: (v) => set({ activeView: v }),
+    toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
+    toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
     setFilter: (f) => set({ filter: f }),
     setViewMode: (m) => set({ viewMode: m }),
     setInspectorTab: (t) => set({ inspectorTab: t }),
@@ -1335,11 +1398,7 @@ export const useStore = create<State>((set, get) => {
         }
         bytes = stringToBytes(text, true);
       } else {
-        let hexStr = s.sendInput;
-        if (s.sendNewline) {
-          hexStr += " 0D 0A";
-        }
-        bytes = parseHex(hexStr);
+        bytes = parseHex(s.sendInput);
         if (!bytes.length) {
           set({ serialMsg: "发送内容不是合法的十六进制" });
           return;
@@ -1438,9 +1497,7 @@ export const useStore = create<State>((set, get) => {
           set({ currentLoopIndex: idx });
           let bytes: number[] = [];
           if (item.hex) {
-            let h = item.content;
-            if (curS.sendNewline) h += " 0D 0A";
-            bytes = parseHex(h);
+            bytes = parseHex(item.content);
           } else {
             let t = item.content;
             if (curS.sendNewline && !t.endsWith("\r\n")) t += "\r\n";

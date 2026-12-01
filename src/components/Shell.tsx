@@ -9,39 +9,19 @@ import { Icon, IC } from "./Icon";
 
 const BAUD_OPTIONS = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000, 2000000];
 
-function Sparkline() {
-  const cyan = "2,16 10,12 18,14 26,7 34,10 42,4 50,8 58,3 66,6 70,5";
-  const green = "2,18 10,17 18,15 26,16 34,13 42,14 50,11 58,13 66,10 70,12";
-  return (
-    <div className="spark">
-      <svg width="70" height="10" viewBox="0 0 72 20">
-        <polyline points={cyan} fill="none" stroke="var(--cyan)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-      <svg width="70" height="7" viewBox="0 0 72 20">
-        <polyline points={green} fill="none" stroke="var(--green)" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-    </div>
-  );
-}
-
 export function TopBar() {
   const {
     products,
     activeProductId,
-    subProducts,
     connection,
     availablePorts,
     frames,
     rxCount,
     txCount,
-    autoSend,
-    aiLevel,
-    toggleAutoSend,
     switchProduct,
     refreshPorts,
     connectPort,
     disconnectPort,
-    setView,
     setSerialParam,
     health,
   } = useStore();
@@ -50,7 +30,6 @@ export function TopBar() {
   const [productMenu, setProductMenu] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [portMenu, setPortMenu] = useState(false);
-  const [baud, setBaud] = useState(connection.baud);
 
   const active = products.find((p) => p.id === activeProductId) ?? products[0];
   const fmt = (n: number) => n.toLocaleString("en-US");
@@ -64,19 +43,18 @@ export function TopBar() {
       </div>
       <div className="topbar-sep" />
 
-      {/* 产品切换 */}
+      {/* 工作区切换 */}
       <div style={{ position: "relative" }}>
-        <button className="product-switch" onClick={() => setProductMenu((v) => !v)}>
+        <button className="product-switch" onClick={() => setProductMenu((v) => !v)} title="切换或管理工作区">
           <Icon cp={IC.product} size={15} color="var(--accent)" />
-          <span className="product-name">{active?.name ?? "未命名产品"}</span>
-          <span className="badge-count">{subProducts.length} 子产品</span>
+          <span className="product-name">{active?.name ?? "默认工作区"}</span>
           <Icon cp={IC.chevronDown} size={15} color="var(--t2)" />
         </button>
         {productMenu && (
           <>
             <div className="menu-mask" onClick={() => setProductMenu(false)} />
             <div className="menu">
-              <div className="menu-title">产品（{products.length}）</div>
+              <div className="menu-title">工作区（{products.length}）</div>
               {products.map((p) => (
                 <button
                   key={p.id}
@@ -100,7 +78,7 @@ export function TopBar() {
                 }}
               >
                 <Icon cp={IC.plus} size={11} color="var(--t2)" />
-                <span>新建产品</span>
+                <span>新建工作区</span>
               </button>
               <button
                 className="menu-item"
@@ -120,27 +98,28 @@ export function TopBar() {
                 }}
               >
                 <Icon cp={IC.trash} size={11} color="var(--red)" />
-                <span>删除产品</span>
+                <span>删除工作区</span>
               </button>
             </div>
           </>
         )}
       </div>
 
-      {/* 串口直接控制栏（SSCom直观体验：端口+波特率+一键开关+参数） */}
+      {/* 串口直接控制栏（SSCom 直观体验：端口 + 波特率 + 一键开关 + 参数） */}
       <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
         <select
           className="cell-select"
-          style={{ height: 26, fontSize: 11, background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 4, padding: "0 6px", fontWeight: 600, maxWidth: 160 }}
+          style={{ height: 26, fontSize: 11, background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 4, padding: "0 6px", fontWeight: 600, maxWidth: 165 }}
           value={connection.port}
           onFocus={() => void refreshPorts()}
-          onChange={(e) => {
-            useStore.setState((s) => ({ connection: { ...s.connection, port: e.target.value } }));
-          }}
+          onChange={(e) => setSerialParam({ port: e.target.value })}
           disabled={connection.connected}
           title="选择串口设备"
         >
           {availablePorts.length === 0 && <option value="">未检测到串口</option>}
+          {connection.port && connection.port !== "__mock__" && !availablePorts.some((p) => p.name === connection.port) && (
+            <option value={connection.port}>{connection.port} (上次)</option>
+          )}
           {availablePorts.map((p) => (
             <option key={p.name} value={p.name}>{p.name} {p.detail ? `(${p.detail})` : ""}</option>
           ))}
@@ -149,13 +128,9 @@ export function TopBar() {
 
         <select
           className="cell-select"
-          style={{ height: 26, fontSize: 11, background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 4, padding: "0 6px", width: 85 }}
-          value={baud}
-          onChange={(e) => {
-            const b = Number(e.target.value);
-            setBaud(b);
-            useStore.setState((s) => ({ connection: { ...s.connection, baud: b } }));
-          }}
+          style={{ height: 26, fontSize: 11, background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 4, padding: "0 6px", width: 82 }}
+          value={connection.baud}
+          onChange={(e) => setSerialParam({ baud: Number(e.target.value) })}
           disabled={connection.connected}
           title="波特率"
         >
@@ -178,7 +153,7 @@ export function TopBar() {
           <button
             className="btn-primary"
             style={{ height: 26, padding: "0 12px", fontSize: 11, background: "var(--green)", borderColor: "var(--green)", color: "#fff", fontWeight: 600, display: "flex", alignItems: "center", gap: 5 }}
-            onClick={() => void connectPort(connection.port || availablePorts[0]?.name, baud)}
+            onClick={() => void connectPort(connection.port || availablePorts[0]?.name || "__mock__", connection.baud)}
             title="点击打开选中的串口"
           >
             <Icon cp={IC.play} size={10} color="#fff" />
@@ -299,19 +274,18 @@ export function TopBar() {
         >
           <Icon cp={IC.refresh} size={10} color="var(--t4)" />
         </button>
-        <Sparkline />
         <span className="rate">{frameRate} 帧/s</span>
       </div>
 
       <div className="topbar-actions">
         <button
           className="ai-switch"
-          style={{ background: "rgba(168,85,247,0.15)", borderColor: "rgba(168,85,247,0.4)" }}
+          style={{ background: "var(--bg-purple-2)", borderColor: "#d8b4fe" }}
           onClick={() => useStore.getState().toggleAi()}
           title="点击打开 AI 智能设计中心（支持 DeepSeek 生成协议/测试用例/整套产品）"
         >
           <Icon cp={IC.ai} size={14} color="var(--purple)" />
-          <span className="ai-switch-label" style={{ color: "#d8b4fe", fontWeight: 600 }}>✨ AI 助手 (DeepSeek)</span>
+          <span className="ai-switch-label" style={{ color: "var(--purple)", fontWeight: 600 }}>✨ AI 助手 (DeepSeek)</span>
         </button>
 
         <button className="btn-primary" onClick={() => void useStore.getState().runActiveCase()}>
@@ -341,42 +315,53 @@ const TABS: { key: ViewKey; label: string; icon: string }[] = [
 ];
 
 export function TabBar() {
-  const { activeView, setView } = useStore();
+  const { activeView, setView, sidebarOpen, toggleSidebar, inspectorOpen, toggleInspector } = useStore();
   return (
     <nav className="tabbar">
+      <button
+        className="mini-btn ghost"
+        style={{ height: 26, padding: "0 8px", marginRight: 4 }}
+        onClick={toggleSidebar}
+        title={sidebarOpen ? "收起左侧工作区栏" : "展开左侧工作区栏"}
+      >
+        <Icon cp={sidebarOpen ? IC.chevronDown : IC.chevronRight} size={11} color="var(--t3)" />
+        <span>{sidebarOpen ? "收起边栏" : "工作区"}</span>
+      </button>
       {TABS.map((t) => (
-        <button key={t.key} className={activeView === t.key ? "tab active" : "tab"} onClick={() => { setView(t.key); if (t.key === "case") useStore.getState().setCaseTab("cases"); }}>
+        <button key={t.key} className={activeView === t.key ? "tab active" : "tab"} onClick={() => setView(t.key)}>
           <Icon cp={t.icon} size={14} color={activeView === t.key ? "var(--t1)" : "var(--t3)"} />
           <span className="label">{t.label}</span>
         </button>
       ))}
       <div className="tabbar-right">
-        </div>
+        {activeView === "terminal" && (
+          <button
+            className="mini-btn ghost"
+            onClick={toggleInspector}
+            title={inspectorOpen ? "收起右侧字段解析/曲线栏" : "展开右侧字段解析/曲线栏"}
+          >
+            <Icon cp={IC.list} size={11} color={inspectorOpen ? "var(--accent)" : "var(--t3)"} />
+            <span>{inspectorOpen ? "隐藏解析栏" : "字段解析"}</span>
+          </button>
+        )}
+      </div>
     </nav>
   );
 }
 
-/* ================= 左侧：产品 → 子产品 → 角色/协议/规则/用例 ================= */
+/* ================= 左侧：通信协议 / 自动化测试 ================= */
 
 type CtxItem = { label: string; danger?: boolean; onClick: () => void };
 type Ctx = { x: number; y: number; items: CtxItem[] } | null;
 
 export function Sidebar() {
   const {
-    products,
-    activeProductId,
-    subProducts,
-    activeSubProductId,
-    roles,
     protocols,
     cases,
-    activeRoleId,
     activeProtocolId,
     activeCaseId,
-    setActiveRole,
     setActiveProtocol,
     setActiveCase,
-    setActiveSubProduct,
     setView,
     activeView,
   } = useStore();
@@ -664,11 +649,10 @@ export function Sidebar() {
 /* ================= 状态栏 ================= */
 
 export function StatusBar() {
-  const { connection, dbStatus, dbError, serialMsg, frames, subProducts, activeSubProductId, openDialog, resetDatabase } = useStore();
+  const { connection, dbStatus, dbError, serialMsg, frames, openDialog, resetDatabase } = useStore();
   const mode = getStorageMode();
   const modeLabel = mode === "idb" ? "SQLite 已保存" : mode === "ls" ? "SQLite 已保存（localStorage）" : "SQLite 仅内存";
   const dbLabel = dbStatus === "ready" ? modeLabel : dbStatus === "error" ? "SQLite 异常" : "SQLite 载入中…";
-  const sp = subProducts.find((x) => x.id === activeSubProductId);
   return (
     <footer className="statusbar">
       <span className={connection.connected ? "dot on" : "dot off"} />
@@ -691,7 +675,7 @@ export function StatusBar() {
           openDialog({
             kind: "confirm",
             title: "数据库异常",
-            desc: `错误：${dbError || "未知"}\n\n可以清空本地数据库重新开始（已保存的产品/协议会丢失）。`,
+            desc: `错误：${dbError || "未知"}\n\n可以清空本地数据库重新开始（已保存的协议/用例会丢失）。`,
             danger: true,
             okText: "清空并重启",
             onOk: () => void resetDatabase(),
@@ -702,7 +686,7 @@ export function StatusBar() {
         {dbStatus === "error" ? "（点击重置）" : ""}
       </span>
       <span style={{ color: "var(--t4)" }} className="ellipsis">
-        {sp ? `当前子产品：${sp.name}` : "未选择子产品"} · {serialMsg}
+        {serialMsg}
       </span>
       <span className="right">
         <span>RX {frames.filter((f) => f.dir === "rx").length} · TX {frames.filter((f) => f.dir === "tx").length}</span>

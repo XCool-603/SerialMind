@@ -2,7 +2,7 @@
 .modal-mask {
   position: fixed;
   inset: 0;
-  background: rgba(6, 9, 13, 0.72);
+  background: rgba(15, 23, 42, 0.42);
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -13,10 +13,10 @@
 .modal {
   width: 900px;
   max-width: 100%;
-  background: #121821;
+  background: var(--bg-panel);
   border: 1px solid var(--line-2);
   border-radius: 10px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.18);
   display: flex;
   flex-direction: column;
 }
@@ -30,7 +30,7 @@
   width: 22px;
   height: 22px;
   border-radius: 9999px;
-  background: #3b1c20;
+  background: var(--bg-red);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -122,18 +122,18 @@
   font-variant-numeric: tabular-nums;
 }
 .byte-chip.diff {
-  background: #3b1c20;
+  background: var(--bg-red);
   color: var(--red);
-  border: 1px solid #6b2b30;
+  border: 1px solid rgba(220, 38, 38, 0.4);
 }
 .byte-chip.warn {
   background: var(--bg-amber);
   color: var(--amber);
-  border: 1px solid #5c4416;
+  border: 1px solid rgba(217, 119, 6, 0.4);
 }
 .byte-chip.len {
-  background: #1a2b3f;
-  color: #7fa6d8;
+  background: var(--bg-blue);
+  color: var(--accent);
 }
 .byte-line .tail {
   font-size: 9px;
@@ -167,7 +167,7 @@
   padding: 10px 12px;
   display: flex;
   gap: 10px;
-  background: #141b25;
+  background: var(--bg-panel-2);
   margin-bottom: 8px;
 }
 .cause-num {
@@ -246,8 +246,8 @@
   font-weight: 600;
   color: var(--t4);
   letter-spacing: 0.4px;
-  background: rgba(255, 255, 255, 0.02);
-  border-bottom: 1px solid rgba(36, 48, 64, 0.6);
+  background: var(--bg-panel-2);
+  border-bottom: 1px solid var(--line-2);
 }
 
 /* 整机验收：验收标准对照 */
@@ -334,8 +334,8 @@
   padding: 6px 10px;
   font-size: 10px;
   color: var(--t4);
-  background: rgba(255, 255, 255, 0.02);
-  border-bottom: 1px solid rgba(36, 48, 64, 0.6);
+  background: var(--bg-panel-2);
+  border-bottom: 1px solid var(--line-2);
 }
 .accept-history-row {
   display: flex;
@@ -344,7 +344,7 @@
   padding: 5px 10px;
   font-size: 10px;
   color: var(--t3);
-  border-bottom: 1px solid rgba(36, 48, 64, 0.35);
+  border-bottom: 1px solid var(--line-3);
 }
 .accept-history-row:last-child {
   border-bottom: none;
@@ -437,7 +437,7 @@
   gap: 7px;
   padding: 4px 6px;
   border-radius: 5px;
-  background: rgba(255, 255, 255, 0.02);
+  background: var(--bg-panel-2);
   margin-bottom: 3px;
   font-size: 10px;
 }
@@ -486,15 +486,15 @@
 }
 .kind-badge.kind-if,
 .kind-badge.kind-while {
-  background: #2a2340;
-  color: #b9a6ff;
+  background: var(--bg-purple-2);
+  color: var(--purple);
 }
 .kind-badge.kind-setVar {
-  background: #17303a;
-  color: #6fd3e0;
+  background: var(--bg-cyan);
+  color: var(--cyan);
 }
 .kind-badge.kind-break,
 .kind-badge.kind-continue {
-  background: #3a2a17;
-  color: #e0a76f;
+  background: var(--bg-amber);
+  color: var(--amber);
 }

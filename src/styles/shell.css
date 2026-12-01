@@ -3,7 +3,7 @@
   display: flex;
   flex-direction: column;
   height: 100%;
-  min-width: 1180px;
+  min-width: 820px;
   background: var(--bg-base);
 }
 
@@ -235,7 +235,7 @@
   gap: 6px;
   padding: 0 10px;
   background: var(--bg-purple-2);
-  border: 1px solid #2b2447;
+  border: 1px solid #d8b4fe;
   border-radius: 8px;
   cursor: pointer;
 }
@@ -690,8 +690,8 @@
   min-width: 0;
 }
 .qs-step.done {
-  border-color: rgba(45, 164, 78, 0.4);
-  background: rgba(20, 40, 26, 0.5);
+  border-color: rgba(22, 163, 74, 0.35);
+  background: var(--bg-green);
 }
 .qs-num {
   flex: none;
@@ -707,7 +707,7 @@
 }
 .qs-step.done .qs-num {
   background: var(--green);
-  color: #04120a;
+  color: #ffffff;
 }
 .qs-text {
   flex: 1;

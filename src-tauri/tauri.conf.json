@@ -16,11 +16,11 @@
         "label": "main",
         "width": 1440,
         "height": 900,
-        "minWidth": 1180,
+        "minWidth": 820,
         "minHeight": 700,
         "resizable": true,
         "center": true,
-        "theme": "Dark",
+        "theme": "Light",
         "dragDropEnabled": false
       }
     ],

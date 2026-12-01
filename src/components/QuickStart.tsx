@@ -8,10 +8,16 @@ import { Icon, IC } from "./Icon";
  */
 export function QuickStart() {
   const { connection, protocols, activeProtocolId, cases, activeCaseId, setView, runActiveCase, running, openDialog } = useStore();
-  const [closed, setClosed] = useState(false);
+  const [closed, setClosed] = useState(() => {
+    try {
+      return localStorage.getItem("serialmind.qs_closed") === "1";
+    } catch {
+      return false;
+    }
+  });
 
   const hasProtocol = !!protocols.find((p) => p.id === activeProtocolId && p.messages[0]?.fields.length);
-  const hasCase = cases.length > 0 && cases.some((c) => c.steps.length > 0);
+  const hasCase = cases.length > 0 && cases.some((c) => c.steps.length > 0 || (c.actions?.length ?? 0) > 0);
   const connected = connection.connected;
 
   const steps = [
@@ -54,7 +60,18 @@ export function QuickStart() {
           {doneCount}/3 步已完成
         </span>
         <span className="spacer" />
-        <button className="qs-close" title="隐藏" onClick={() => setClosed(true)}>
+        <button
+          className="qs-close"
+          title="隐藏"
+          onClick={() => {
+            setClosed(true);
+            try {
+              localStorage.setItem("serialmind.qs_closed", "1");
+            } catch {
+              /* noop */
+            }
+          }}
+        >
           <Icon cp={IC.close} size={11} color="var(--t4)" />
         </button>
       </div>

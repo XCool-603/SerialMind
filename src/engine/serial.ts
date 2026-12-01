@@ -42,6 +42,7 @@ async function tauriListen(event: string, handler: (payload: unknown) => void): 
 }
 
 let tauriUnlisten: (() => void) | null = null;
+let tauriUnlistenClosed: (() => void) | null = null;
 let opened = false;
 
 /* ---------------- 模拟设备（回环，不需要硬件） ---------------- */
@@ -83,7 +84,11 @@ export interface SerialOpts {
   flowControl?: "none" | "hardware" | "software";
 }
 
-export async function connectSerial(opts: SerialOpts, onData: DataHandler): Promise<string> {
+export async function connectSerial(
+  opts: SerialOpts,
+  onData: DataHandler,
+  onClosed?: () => void,
+): Promise<string> {
   if (isTauri()) {
     const path = opts.path;
     if (!path) throw new Error("请先选择端口");
@@ -96,8 +101,13 @@ export async function connectSerial(opts: SerialOpts, onData: DataHandler): Prom
       flowControl: opts.flowControl ?? "none",
     });
     if (tauriUnlisten) tauriUnlisten();
+    if (tauriUnlistenClosed) tauriUnlistenClosed();
     tauriUnlisten = await tauriListen("serial://data", (payload) => {
       if (Array.isArray(payload)) onData(payload as number[]);
+    });
+    tauriUnlistenClosed = await tauriListen("serial://closed", () => {
+      opened = false;
+      onClosed?.();
     });
     opened = true;
     return name;
@@ -179,6 +189,10 @@ export async function disconnectSerial(): Promise<void> {
     if (tauriUnlisten) {
       tauriUnlisten();
       tauriUnlisten = null;
+    }
+    if (tauriUnlistenClosed) {
+      tauriUnlistenClosed();
+      tauriUnlistenClosed = null;
     }
     await tauriInvoke("close_port");
     opened = false;

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useStore } from "../engine/store";
 import { Icon, IC } from "../components/Icon";
-import { decodeFrame, encodeMessage, resolveLayout } from "../engine/codec";
+import { decodeFrame, encodeMessage, formatEnumValue, resolveLayout } from "../engine/codec";
 import { messageLength, type PdlMessage, type PdlProtocol } from "../engine/pdl";
 import { readBigEndian, toHex, undoOrder } from "../engine/bytes";
 
@@ -10,10 +10,23 @@ interface Props {
   msg: PdlMessage;
 }
 
+function buildInitValues(msg: PdlMessage): Record<string, number> {
+  const init: Record<string, number> = {};
+  for (const f of msg.fields) {
+    if (f.type === "crc" || f.hex) continue;
+    init[f.name] = Number(f.value ?? 0);
+  }
+  const lenField = msg.fields.find((f) => f.name === "len" || f.name === "length");
+  if (lenField && msg.fields.some((f) => f.sizeExpr)) {
+    init[lenField.name] = Number(lenField.value ?? 8);
+  }
+  return init;
+}
+
 /** 协议调试面板：填字段 → 组包预览 → 发送 → 看解析回包 */
 export function ProtocolDebug({ proto, msg }: Props) {
   const { sendBytes, frames, connection, paused, togglePause, clearFrames } = useStore();
-  const [values, setValues] = useState<Record<string, number>>({});
+  const [values, setValues] = useState<Record<string, number>>(() => buildInitValues(msg));
   const [error, setError] = useState("");
   /** 固定字节字段的可编辑值（不落库，只影响本次发送） */
   const [hexEdits, setHexEdits] = useState<Record<string, string>>({});
@@ -21,21 +34,11 @@ export function ProtocolDebug({ proto, msg }: Props) {
   const [formats, setFormats] = useState<Record<string, "hex" | "dec">>({});
 
   /** 字段结构 + 默认值的签名，变了就重新初始化表单 */
-  const fieldSig = msg.fields.map((f) => `${f.id}:${f.value ?? ""}:${f.size}:${f.type}`).join("|");
+  const fieldSig = msg.fields.map((f) => `${f.id}:${f.value ?? ""}:${f.size}:${f.type}:${f.enumMulti ? 1 : 0}`).join("|");
 
   // 切换报文/协议时，用字段默认值初始化表单
   useEffect(() => {
-    const init: Record<string, number> = {};
-    for (const f of msg.fields) {
-      if (f.type === "crc" || f.hex) continue;
-      init[f.name] = Number(f.value ?? 0);
-    }
-    // 变长协议：长度字段给个默认（样例帧长度或 8）
-    const lenField = msg.fields.find((f) => f.name === "len" || f.name === "length");
-    if (lenField && msg.fields.some((f) => f.sizeExpr)) {
-      init[lenField.name] = Number(lenField.value ?? 8);
-    }
-    setValues(init);
+    setValues(buildInitValues(msg));
     setError("");
     // 字段默认值/结构变了也要重新同步（否则改了默认值，这里还是旧值）
   }, [fieldSig, proto.id]);
@@ -124,7 +127,12 @@ export function ProtocolDebug({ proto, msg }: Props) {
               .map(({ field: f, offset, size }) => {
                 const base = formats[f.name] ?? "hex";
                 const isAuto = f.type === "crc" || f.auto === "frameLength" || !!f.valueExpr;
-                const enumEntries = f.enumMap ? Object.entries(f.enumMap) : [];
+                const enumEntries = f.enumMap
+                  ? Object.entries(f.enumMap)
+                      .map(([k, v]) => [Number(k), v] as const)
+                      .filter(([k]) => Number.isFinite(k))
+                      .sort((a, b) => a[0] - b[0])
+                  : [];
                 const num = Number(values[f.name] ?? 0);
                 // 自动字段：从组包结果里读回真实值，便于切换进制查看
                 const autoNum = computed[f.name] ?? 0;
@@ -132,11 +140,14 @@ export function ProtocolDebug({ proto, msg }: Props) {
                 const asHex = shown.toString(16).toUpperCase().padStart(Math.max(2, size * 2), "0");
                 const asDec = String(shown);
                 return (
-                  <label className="pdbg-field" key={f.id}>
+                  <div className="pdbg-field" key={f.id}>
                     <span className="pdbg-label" title={f.desc ?? ""}>
                       {f.name}
-                      <span className="pdbg-type">{size}B</span>
+                      <span className="pdbg-type">
+                        {size}B{size > 1 && f.hex === undefined ? (f.byteOrder === "DCBA" || f.byteOrder === "BADC" ? "·小端" : "·大端") : ""}
+                      </span>
                       <button
+                        type="button"
                         className="pdbg-fmt"
                         title="切换 HEX / 十进制"
                         onClick={() => setFormats((x) => ({ ...x, [f.name]: (x[f.name] ?? "hex") === "hex" ? "dec" : "hex" }))}
@@ -175,22 +186,55 @@ export function ProtocolDebug({ proto, msg }: Props) {
                           }}
                         />
                       )
+                    ) : enumEntries.length > 0 && f.enumMulti ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <div className="enum-chip-group">
+                          {enumEntries.map(([k, label]) => {
+                            const checked = k === 0 ? num === 0 : (num & k) === k;
+                            return (
+                              <button
+                                key={k}
+                                type="button"
+                                className={checked ? "enum-chip checked" : "enum-chip"}
+                                onClick={() => {
+                                  const nextVal = k === 0 ? 0 : checked ? num & ~k : num | k;
+                                  setValues((v) => ({ ...v, [f.name]: nextVal }));
+                                }}
+                              >
+                                <span>{checked ? "☑" : "☐"}</span>
+                                <span>
+                                  {base === "hex"
+                                    ? `${k.toString(16).toUpperCase().padStart(2, "0")} ${label}`
+                                    : `${k} ${label}`}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <span style={{ fontSize: 9, color: "var(--accent)", fontFamily: "var(--mono)" }}>
+                          组合值：{formatEnumValue(num, f.enumMap, true, size, base)}
+                        </span>
+                      </div>
                     ) : enumEntries.length ? (
                       <select
                         className="cell-select pdbg-input"
                         value={String(num)}
                         onChange={(e) => setValues((v) => ({ ...v, [f.name]: Number(e.target.value) }))}
                       >
+                        {!enumEntries.some(([k]) => k === num) && (
+                          <option value={String(num)}>{num} (当前值)</option>
+                        )}
                         {enumEntries.map(([k, label]) => (
                           <option key={k} value={k}>
                             {base === "hex"
-                              ? `${Number(k).toString(16).padStart(2, "0").toUpperCase()} ${label}`
-                              : `${Number(k)} ${label}`}
+                              ? `${k.toString(16).padStart(2, "0").toUpperCase()} ${label}`
+                              : `${k} ${label}`}
                           </option>
                         ))}
                       </select>
                     ) : f.type === "bool" ? (
                       <button
+                        type="button"
                         className={values[f.name] ? "switch-track on" : "switch-track"}
                         style={{ marginTop: 3 }}
                         onClick={() => setValues((v) => ({ ...v, [f.name]: v[f.name] ? 0 : 1 }))}
@@ -213,7 +257,7 @@ export function ProtocolDebug({ proto, msg }: Props) {
                         }}
                       />
                     )}
-                  </label>
+                  </div>
                 );
               })}
           </div>

@@ -24,15 +24,15 @@ function prompt(title: string, label: string, value: string, okText: string, onO
   });
 }
 
-/* ---------------- 产品 ---------------- */
+/* ---------------- 工作区 ---------------- */
 export function newProduct() {
-  prompt("新建产品", "产品名称", "", "创建", (name) => s().createProduct(name), "产品是顶层容器，下面挂子产品。");
+  prompt("新建工作区", "工作区名称", "", "创建", (name) => s().createProduct(name), "用工作区隔离不同项目或设备的协议与测试用例。");
 }
 export function renameProduct(p: ProductItem) {
-  prompt("重命名产品", "产品名称", p.name, "保存", (name) => s().renameProduct(p.id, name));
+  prompt("重命名工作区", "工作区名称", p.name, "保存", (name) => s().renameProduct(p.id, name));
 }
 export function deleteProduct(p: ProductItem) {
-  confirmDelete("删除产品", `确定删除「${p.name}」？其下子产品、角色、用例会一并移除。`, () => s().deleteProduct(p.id));
+  confirmDelete("删除工作区", `确定删除「${p.name}」？其下协议和用例会一并移除。`, () => s().deleteProduct(p.id));
 }
 
 /* ---------------- 子产品 ---------------- */
@@ -147,7 +147,7 @@ export function newProtocol() {
   s().openDialog({
     kind: "form",
     title: "新建协议",
-    desc: "一个子产品可以有多个协议（心跳 / 车辆上线 / 状态查询…），各自独立定义帧结构。",
+    desc: "一个工作区可以有多个协议（心跳 / 控制 / 查询…），各自独立定义帧结构。",
     fields: [
       { key: "name", label: "协议名", value: "", placeholder: "例如：心跳 / 车辆上线" },
       {
@@ -169,12 +169,12 @@ export function renameProtocol(id: string, name: string) {
   prompt("重命名协议", "协议名", name, "保存", (v) => s().updateProtocol(id, { name: v }));
 }
 export function deleteProtocol(id: string, name: string) {
-  confirmDelete("删除协议", `确定删除「${name}」？引用它的子产品会变成未绑定。`, () => s().deleteProtocol(id));
+  confirmDelete("删除协议", `确定删除「${name}」？`, () => s().deleteProtocol(id));
 }
 
 /* ---------------- 用例 ---------------- */
 export function newCase() {
-  prompt("新建用例", "用例名", "", "创建", (name) => s().createCase(name), "用例属于当前子产品，跑在某个角色上。");
+  prompt("新建用例", "用例名", "", "创建", (name) => s().createCase(name), "用例可绑定一个或多个通信协议进行周期/递增下发和断言。");
 }
 export function renameCase(c: CaseItem) {
   prompt("重命名用例", "用例名", c.name, "保存", (name) => s().updateCase(c.id, { name }));
@@ -184,8 +184,7 @@ export function deleteCase(c: CaseItem) {
 }
 
 /**
- * 一键生成示例用例：用当前协议的默认帧发一帧，再断言第一个字段
- * 让用户先跑通「发→收→断言→报告」，再自己改
+ * 一键生成示例用例：用当前协议生成一个图形化下发任务 + 可选字段断言
  */
 export async function createSampleCase() {
   const st = s();
@@ -200,51 +199,43 @@ export async function createSampleCase() {
     });
     return;
   }
-  const { encodeMessage } = await import("../engine/codec");
-  const { toHex } = await import("../engine/bytes");
   const msg = proto.messages[0];
-  let bytes: number[] = [];
-  try {
-    bytes = encodeMessage(proto, msg, {});
-  } catch {
-    bytes = [];
-  }
-  // 只挑「普通数值字段」做断言（跳过自动计算、固定字节、枚举）
   const target = msg.fields.find(
     (f) => f.type !== "crc" && !f.auto && !f.valueExpr && f.hex === undefined && f.type !== "bytes" && typeof f.value === "number",
   );
-  const steps: CaseStep[] = [
-    {
-      id: `s${Date.now()}a`,
-      kind: "send",
-      text: "send",
-      detail: bytes.length ? toHex(bytes) : "00",
-      timeout: "3s",
-    },
-  ];
-  if (target) {
-    steps.push({
-      id: `s${Date.now()}b`,
-      kind: "expect",
-      text: "expect",
-      detail: "field",
-      fields: [{ label: target.name, value: `equals ${Number(target.value ?? 0)}` }],
-      timeout: "within 2s",
-    });
-  }
+  const steps: CaseStep[] = target
+    ? [
+        {
+          id: `s${Date.now()}b`,
+          kind: "expect",
+          text: "expect",
+          detail: "field",
+          fields: [{ label: target.name, value: `equals ${Number(target.value ?? 0)}` }],
+          timeout: "within 2s",
+        },
+      ]
+    : [];
   s().createCase(`${proto.name} 冒烟`);
   const id = s().activeCaseId;
-  s().updateCaseSteps(id, steps);
-  s().setView("case");
-  st.openDialog({
-    kind: "confirm",
-    title: "示例用例已生成",
-    desc: `用例「${proto.name} 冒烟」里有 2 步：\n1. 发一帧 ${bytes.length} 字节\n2. 断言字段 ${target?.name ?? "—"} = ${Number(target?.value ?? 0)}\n\n点「运行用例」就能看到报告。`,
-    okText: "知道了",
-    onOk: () => {
-      /* 关闭即可 */
-    },
+  s().updateCase(id, {
+    intervalMs: 1000,
+    repeat: 1,
+    actions: [
+      {
+        id: `act_${Date.now()}`,
+        name: `下发「${proto.name}」`,
+        protocolId: proto.id,
+        messageId: msg.id,
+        intervalMs: 1000,
+        enabled: true,
+        fields: [],
+      },
+    ],
+    steps,
+    stepCount: steps.length,
+    assertionCount: steps.length,
   });
+  s().setView("case");
 }
 
 /* ---------------- 规则 ---------------- */

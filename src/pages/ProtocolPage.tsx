@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useStore } from "../engine/store";
 import { Icon, IC } from "../components/Icon";
 import { EmptyState } from "../components/Empty";
 import { ProtocolDebug } from "./ProtocolDebug";
 import { parseHex, toHex, type ByteOrder } from "../engine/bytes";
 import { messageLength, type PdlField, type PdlMessage, type PdlProtocol } from "../engine/pdl";
-import { detectChecksum, roundTrip } from "../engine/codec";
+import { decodeEnumLabels, detectChecksum, formatEnumValue, roundTrip } from "../engine/codec";
 import {
   ALGORITHM_GROUPS,
   ALGORITHM_META,
@@ -13,7 +13,7 @@ import {
   type ChecksumAlgorithm,
 } from "../engine/crc";
 
-/** 真正支持编解码的字段类型（array/tlv/nested 等未实现，不放进选项） */
+/** 真正支持编解码的字段类型 */
 const TYPE_OPTIONS: PdlField["type"][] = [
   "uint",
   "int",
@@ -35,16 +35,10 @@ const FRAMING_MODES: { key: PdlProtocol["framing"]["mode"]; label: string; hint:
   { key: "script", label: "脚本", hint: "自定义分帧逻辑" },
 ];
 
-/**
- * 按顺序重算 offset。
- * 规则：
- *  - 校验字段（crc）**永远排到最后**，保证 sum/CRC 在帧尾
- *  - 带偏移表达式（如 len - 1）的字段位置由表达式决定
- */
+/** 按当前顺序重算 offset（保留用户拖拽顺序，支持校验位后带帧尾字节） */
 function recalc(fields: PdlField[]): PdlField[] {
-  const ordered = [...fields.filter((f) => f.type !== "crc"), ...fields.filter((f) => f.type === "crc")];
   let off = 0;
-  return ordered.map((f) => {
+  return fields.map((f) => {
     if (f.offset < 0) return f;
     if (f.offsetExpr) return { ...f };
     const next = { ...f, offset: off };
@@ -78,19 +72,119 @@ function enumToText(map?: Record<number, string>): string {
     .join(", ");
 }
 
+function parseEnumKeyInput(raw: string): number | null {
+  const t = raw.trim();
+  if (!t) return null;
+  if (/^0x[0-9a-fA-F]+$/i.test(t)) return parseInt(t.slice(2), 16);
+  if (/^d\d+$/i.test(t)) return Number(t.slice(1));
+  if (/^[0-9a-fA-F]+$/.test(t) && /[a-fA-F]/.test(t)) return parseInt(t, 16);
+  const n = Number(t);
+  return Number.isFinite(n) ? Math.trunc(n) : null;
+}
+
+type EnumDraftRow = { keyText: string; label: string };
+
+interface EnumEditorState {
+  fieldId: string;
+  fieldName: string;
+  multi: boolean;
+  rows: EnumDraftRow[];
+  previewVal: number;
+}
+
+function formatFieldValue(f: PdlField): string {
+  if (f.hex !== undefined) return f.hex;
+  if (f.valueFormat === "hex") {
+    return Number(f.value ?? 0).toString(16).toUpperCase().padStart(Math.max(2, (f.size || 1) * 2), "0");
+  }
+  return String(f.value ?? 0);
+}
+
+/** 值输入框：本地草稿态编辑，不打断负数 `-` 或多字节 HEX 输入 */
+function FieldValueInput({
+  field,
+  onCommit,
+}: {
+  field: PdlField;
+  onCommit: (patch: Partial<PdlField>) => void;
+}) {
+  const formatted = formatFieldValue(field);
+  const [draft, setDraft] = useState(formatted);
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) setDraft(formatted);
+  }, [formatted, focused]);
+
+  const applyDraft = (raw: string) => {
+    const s = raw.trim();
+    if (!s) {
+      onCommit({ value: 0, hex: undefined });
+      return;
+    }
+    if (field.valueFormat === "hex" && /^[0-9a-fA-F]+$/.test(s)) {
+      onCommit({ value: parseInt(s, 16) || 0, hex: undefined });
+      return;
+    }
+    const looksHex = field.type === "bytes" || /\s/.test(s) || (/[a-fA-F]/.test(s) && !/^0x/i.test(s));
+    if (looksHex && /^[0-9a-fA-F\s]+$/.test(s)) {
+      const clean = s.replace(/\s/g, "");
+      const bytes = Math.floor(clean.length / 2);
+      onCommit({
+        hex: s.toUpperCase(),
+        value: 0,
+        ...(field.sizeExpr || bytes < 1 ? {} : { size: bytes }),
+      });
+    } else if (/^0x[0-9a-fA-F]+$/i.test(s)) {
+      onCommit({ value: Number(s), hex: undefined });
+    } else {
+      const num = Number(s);
+      if (Number.isFinite(num)) onCommit({ value: num, hex: undefined });
+    }
+  };
+
+  return (
+    <input
+      className="cell-input"
+      value={focused ? draft : formatted}
+      title={field.valueFormat === "hex" ? "十六进制填写，如 0A" : "十进制、0x十六进制、或 DE 21 09 字节串"}
+      placeholder={field.valueFormat === "hex" ? "0A" : "0 / 0x1F / DE 21"}
+      onFocus={(e) => {
+        setFocused(true);
+        setDraft(formatted);
+        e.currentTarget.select();
+      }}
+      onChange={(e) => {
+        const val = e.target.value;
+        setDraft(val);
+        const s = val.trim();
+        // 输入完整数字或明确 HEX 时即时同步预览，中间态如 "-" 暂不强制覆盖
+        if (s && s !== "-" && !s.endsWith("x") && !s.endsWith("X")) {
+          applyDraft(val);
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        applyDraft(draft);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.currentTarget.blur();
+        }
+      }}
+    />
+  );
+}
+
 export function ProtocolPage() {
   const {
     protocols,
     activeProtocolId,
-    subProducts,
-    activeSubProductId,
     updateProtocol,
-    deleteProtocol,
     duplicateProtocol,
     openDialog,
     setView,
-    forceSaveSeq,
-    setRoundTripFailed,
+    setShowRoundTripModal,
   } = useStore();
 
   const active = protocols.find((p) => p.id === activeProtocolId);
@@ -101,29 +195,48 @@ export function ProtocolPage() {
   const [gapMs, setGapMs] = useState(active?.framing.gapMs ?? 20);
   const [prefix, setPrefix] = useState(active?.framing.prefix ?? "");
   const [algorithm, setAlgorithm] = useState<ChecksumAlgorithm>(active?.checksum.algorithm ?? "ADD8");
+  const [checksumFrom, setChecksumFrom] = useState(active?.checksum.from ?? 0);
   const [sampleHex, setSampleHex] = useState(active?.sampleFrame ?? "");
-  const [dirty, setDirty] = useState(false);
+  const [savedAt, setSavedAt] = useState("");
   const [selectedId, setSelectedId] = useState("");
+  const [debugOpen, setDebugOpen] = useState(false);
   const [builderOpen, setBuilderOpen] = useState(false);
   const [builderSample, setBuilderSample] = useState("");
   const [builderSplit, setBuilderSplit] = useState("");
   const [dragFieldId, setDragFieldId] = useState<string | null>(null);
   const [overFieldId, setOverFieldId] = useState<string | null>(null);
+  const [enumEditor, setEnumEditor] = useState<EnumEditorState | null>(null);
+  const [multiOpenId, setMultiOpenId] = useState<string>("");
 
-  // 切换协议 → 重置本地编辑态
+  useEffect(() => {
+    if (!multiOpenId) return;
+    const onDown = () => setMultiOpenId("");
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [multiOpenId]);
+
+  // 切换协议 → 同步本地编辑态
   useEffect(() => {
     if (!active) return;
-    // 打开时规范化：校验字段强制排到帧尾（老数据里 sum 可能在中间）
-    setMessages(cloneMessages(active.messages).map((m) => ({ ...m, fields: recalc(m.fields) })));
+    setMessages(cloneMessages(active.messages));
     setMsgId(active.messages[0]?.id ?? "");
     setFraming(active.framing.mode);
     setGapMs(active.framing.gapMs);
     setPrefix(active.framing.prefix ?? "");
     setAlgorithm(active.checksum.algorithm);
+    setChecksumFrom(active.checksum.from ?? 0);
     setSampleHex(active.sampleFrame ?? "");
-    setDirty(false);
+    setSavedAt("");
     setSelectedId("");
   }, [active?.id]);
+
+  // 外部（例如 RoundTripModal 一键应用算法）改了当前协议时同步回来
+  useEffect(() => {
+    if (!active) return;
+    if (active.checksum.algorithm !== algorithm) setAlgorithm(active.checksum.algorithm);
+    if ((active.checksum.from ?? 0) !== checksumFrom) setChecksumFrom(active.checksum.from ?? 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active?.checksum.algorithm, active?.checksum.from]);
 
   const msg = messages.find((m) => m.id === msgId) ?? messages[0];
   const fields = msg?.fields ?? [];
@@ -134,10 +247,10 @@ export function ProtocolPage() {
     return {
       ...active,
       framing: { ...active.framing, mode: framing, gapMs, prefix: prefix.trim() || undefined },
-      checksum: { ...active.checksum, algorithm },
+      checksum: { ...active.checksum, algorithm, from: checksumFrom },
       messages,
     };
-  }, [active, framing, gapMs, prefix, algorithm, messages]);
+  }, [active, framing, gapMs, prefix, algorithm, checksumFrom, messages]);
 
   const sample = useMemo(() => parseHex(sampleHex), [sampleHex]);
 
@@ -165,55 +278,83 @@ export function ProtocolPage() {
     nextGap = gapMs,
     nextPrefix = prefix,
     nextAlgo = algorithm,
+    nextFrom = checksumFrom,
     nextSample = sampleHex,
   ) => {
     if (!active) return;
     updateProtocol(active.id, {
       messages: nextMessages,
       framing: { ...active.framing, mode: nextFraming, gapMs: nextGap, prefix: nextPrefix.trim() || undefined },
-      checksum: { ...active.checksum, algorithm: nextAlgo },
+      checksum: { ...active.checksum, algorithm: nextAlgo, from: nextFrom },
       sampleFrame: nextSample,
     });
+    setSavedAt(new Date().toLocaleTimeString());
   };
-
-  const activeRef = useRef(active);
-  activeRef.current = active;
-  const messagesRef = useRef(messages);
-  messagesRef.current = messages;
-  const framingRef = useRef(framing);
-  framingRef.current = framing;
-  const gapMsRef = useRef(gapMs);
-  gapMsRef.current = gapMs;
-  const prefixRef = useRef(prefix);
-  prefixRef.current = prefix;
-  const algorithmRef = useRef(algorithm);
-  algorithmRef.current = algorithm;
-  const sampleHexRef = useRef(sampleHex);
-  sampleHexRef.current = sampleHex;
-
-  useEffect(() => {
-    return () => {
-      if (activeRef.current) {
-        useStore.getState().updateProtocol(activeRef.current.id, {
-          messages: messagesRef.current,
-          framing: { ...activeRef.current.framing, mode: framingRef.current, gapMs: gapMsRef.current, prefix: prefixRef.current.trim() || undefined },
-          checksum: { ...activeRef.current.checksum, algorithm: algorithmRef.current },
-          sampleFrame: sampleHexRef.current,
-        });
-      }
-    };
-  }, []);
 
   const patchFields = (next: PdlField[]) => {
     if (!msg) return;
     const nextMsgs = messages.map((m) => (m.id === msg.id ? { ...m, fields: next } : m));
     setMessages(nextMsgs);
-    setDirty(false);
     syncToStore(nextMsgs);
   };
 
   const updateField = (id: string, patch: Partial<PdlField>) => {
     patchFields(recalc(fields.map((f) => (f.id === id ? { ...f, ...patch } : f))));
+  };
+
+  /** 批量设置多字节数据字段的大小端（不覆盖固定字节/单字节/校验） */
+  const applyEndianToAll = (order: ByteOrder) => {
+    let changed = 0;
+    const next = fields.map((f) => {
+      if ((f.size > 1 || f.sizeExpr) && f.type !== "crc" && f.type !== "bytes" && f.hex === undefined) {
+        changed++;
+        return { ...f, byteOrder: order };
+      }
+      return f;
+    });
+    if (changed > 0) patchFields(recalc(next));
+  };
+
+  /** 打开可视化枚举编辑器（支持单选与多选叠加 1+2=3） */
+  const openEnumEditor = (f: PdlField) => {
+    const entries = Object.entries(f.enumMap ?? {})
+      .map(([k, v]) => [Number(k), v] as const)
+      .filter(([k]) => Number.isFinite(k))
+      .sort((a, b) => a[0] - b[0]);
+    const useHex = f.valueFormat !== "dec" && entries.some(([k]) => k > 9);
+    const rows: EnumDraftRow[] = entries.length
+      ? entries.map(([k, v]) => ({
+          keyText: useHex ? `0x${k.toString(16).toUpperCase().padStart(2, "0")}` : String(k),
+          label: v,
+        }))
+      : [
+          { keyText: "1", label: "功能1" },
+          { keyText: "2", label: "功能2" },
+          { keyText: "4", label: "功能3" },
+        ];
+    setEnumEditor({
+      fieldId: f.id,
+      fieldName: f.name,
+      multi: !!f.enumMulti,
+      rows,
+      previewVal: Number(f.value ?? (entries.length ? entries[0][0] : 0)) || 0,
+    });
+  };
+
+  const saveEnumEditor = () => {
+    if (!enumEditor) return;
+    const nextMap: Record<number, string> = {};
+    for (const r of enumEditor.rows) {
+      const k = parseEnumKeyInput(r.keyText);
+      const label = r.label.trim();
+      if (k !== null && label) nextMap[k] = label;
+    }
+    const hasKeys = Object.keys(nextMap).length > 0;
+    updateField(enumEditor.fieldId, {
+      enumMap: hasKeys ? nextMap : undefined,
+      enumMulti: hasKeys ? enumEditor.multi : undefined,
+    });
+    setEnumEditor(null);
   };
 
   const addField = () => {
@@ -232,7 +373,6 @@ export function ProtocolPage() {
 
   const removeField = (id: string) => patchFields(recalc(fields.filter((f) => f.id !== id)));
 
-  /** 拖拽把字段挪到目标字段的位置 */
   const moveFieldTo = (fromId: string, toId: string) => {
     const i = fields.findIndex((f) => f.id === fromId);
     const j = fields.findIndex((f) => f.id === toId);
@@ -243,8 +383,8 @@ export function ProtocolPage() {
     patchFields(recalc(next));
   };
 
-  /** 字段设置：只显示和当前类型相关的项 */
-  const editField = (f: PdlField) => {
+  /** 高级设置弹窗：只放枚举 / 位段 / 自动表达式 / 变长表达式等低频项 */
+  const editFieldAdvanced = (f: PdlField) => {
     const adv: {
       key: string;
       label: string;
@@ -252,9 +392,7 @@ export function ProtocolPage() {
       type?: "text" | "number" | "checkbox" | "select";
       options?: { value: string; label: string }[];
       placeholder?: string;
-    }[] = [
-      { key: "type", label: "类型", type: "select", value: f.type, options: TYPE_OPTIONS.map((t) => ({ value: t, label: t })) },
-    ];
+    }[] = [];
 
     if (f.type === "crc") {
       adv.push({
@@ -267,35 +405,10 @@ export function ProtocolPage() {
     }
 
     if (f.type === "bytes" || f.hex) {
-      adv.push({ key: "hex", label: "固定字节HEX（留空=恢复成可填数值）", value: f.hex ?? "", placeholder: "DE 21 09 F6 60" });
-    }
-
-    if (f.type !== "crc" && f.type !== "bytes" && f.size > 1) {
-      adv.push({
-        key: "byteOrder",
-        label: "字节序",
-        type: "select",
-        value: f.byteOrder ?? "ABCD",
-        options: [
-          { value: "ABCD", label: "ABCD 大端（高字节先）" },
-          { value: "BADC", label: "BADC 字节交换" },
-          { value: "CDAB", label: "CDAB 字交换" },
-          { value: "DCBA", label: "DCBA 小端（低字节先）" },
-        ],
-      });
+      adv.push({ key: "hex", label: "固定字节HEX（留空=可填数值）", value: f.hex ?? "", placeholder: "DE 21 09 F6 60" });
     }
 
     if (f.type !== "crc" && f.type !== "bytes") {
-      adv.push({
-        key: "valueFormat",
-        label: "值格式",
-        type: "select",
-        value: f.valueFormat ?? "hex",
-        options: [
-          { value: "dec", label: "十进制（10）" },
-          { value: "hex", label: "十六进制（0A）" },
-        ],
-      });
       adv.push({
         key: "valueExprPreset",
         label: "自动计算",
@@ -311,37 +424,34 @@ export function ProtocolPage() {
                   ? "custom"
                   : "",
         options: [
-          { value: "", label: "不自动（我自己填值）" },
+          { value: "", label: "不自动（手动填值）" },
           { value: "auto-len", label: "整帧长度" },
           { value: "ff-len", label: "长度反码 0xFF - len" },
           { value: "100-len", label: "长度补码 0x100 - len" },
           { value: "custom", label: "自定义表达式" },
         ],
       });
-      if (f.valueExpr || f.auto) {
-        adv.push({ key: "valueExpr", label: "自定义表达式", value: f.valueExpr ?? "", placeholder: "0xFF - len" });
-      }
-      adv.push({ key: "enumMap", label: "枚举", value: enumToText(f.enumMap), placeholder: "十六进制：60=启动, 61=停止" });
+      adv.push({ key: "valueExpr", label: "自定义表达式", value: f.valueExpr ?? "", placeholder: "如 0xFF - len" });
+      adv.push({ key: "enumMap", label: "枚举映射", value: enumToText(f.enumMap), placeholder: "60=启动, 61=停止" });
       if (f.type === "bool" || f.type === "bitfield") {
         adv.push({ key: "bits", label: "位段", value: f.bits ?? "", placeholder: "15..0" });
       }
+      adv.push({ key: "unit", label: "单位", value: f.unit ?? "", placeholder: "如 mm / m / V" });
     }
 
-    if (f.sizeExpr || f.offsetExpr || f.type === "bytes") {
-      adv.push({ key: "sizeExpr", label: "长度表达式", value: f.sizeExpr ?? "", placeholder: "len - 5（变长数据域）" });
-      adv.push({ key: "offsetExpr", label: "偏移表达式", value: f.offsetExpr ?? "", placeholder: "len - 1（固定在帧尾）" });
-    }
+    adv.push({ key: "sizeExpr", label: "变长长度表达式", value: f.sizeExpr ?? "", placeholder: "如 len - 5" });
+    adv.push({ key: "offsetExpr", label: "动态偏移表达式", value: f.offsetExpr ?? "", placeholder: "如 len - 1" });
 
     openDialog({
       kind: "form",
-      title: `字段设置 · ${f.name}`,
-      desc: f.type === "crc" ? "校验字段会自动排在帧尾。" : "只显示和当前类型相关的选项。",
+      title: `高级设置 · ${f.name}`,
+      desc: "常用类型、字节序、进制格式已可直接内联修改；这里配置表达式、枚举与位段。",
       fields: adv,
-      okText: "保存",
+      okText: "应用",
       onOk: (v) => {
-        if (v.algorithm && v.algorithm !== algorithm) {
-          setAlgorithm(v.algorithm as ChecksumAlgorithm);
-          setDirty(true);
+        const nextAlgo = v.algorithm ? (v.algorithm as ChecksumAlgorithm) : algorithm;
+        if (v.algorithm && nextAlgo !== algorithm) {
+          setAlgorithm(nextAlgo);
         }
         const valueExpr =
           v.valueExprPreset === "auto-len"
@@ -353,18 +463,32 @@ export function ProtocolPage() {
                 : v.valueExprPreset === "custom"
                   ? v.valueExpr?.trim() || undefined
                   : undefined;
-        updateField(f.id, {
-          auto: v.valueExprPreset === "auto-len" ? ("frameLength" as const) : undefined,
-          type: (v.type || f.type) as PdlField["type"],
-          byteOrder: (v.byteOrder || undefined) as ByteOrder | undefined,
-          valueFormat: (v.valueFormat === "hex" ? "hex" : "dec") as "dec" | "hex",
-          valueExpr,
-          hex: v.hex?.trim() || undefined,
-          sizeExpr: v.sizeExpr?.trim() || undefined,
-          offsetExpr: v.offsetExpr?.trim() || undefined,
-          enumMap: textToEnum(v.enumMap),
-          bits: v.bits?.trim() || undefined,
-        });
+        const nextMsgs = messages.map((m) =>
+          m.id === msg?.id
+            ? {
+                ...m,
+                fields: recalc(
+                  m.fields.map((it) =>
+                    it.id === f.id
+                      ? {
+                          ...it,
+                          auto: v.valueExprPreset === "auto-len" ? ("frameLength" as const) : undefined,
+                          valueExpr,
+                          hex: v.hex !== undefined ? v.hex.trim() || undefined : it.hex,
+                          sizeExpr: v.sizeExpr?.trim() || undefined,
+                          offsetExpr: v.offsetExpr?.trim() || undefined,
+                          enumMap: v.enumMap !== undefined ? textToEnum(v.enumMap) : it.enumMap,
+                          bits: v.bits !== undefined ? v.bits.trim() || undefined : it.bits,
+                          unit: v.unit !== undefined ? v.unit.trim() || undefined : it.unit,
+                        }
+                      : it,
+                  ),
+                ),
+              }
+            : m,
+        );
+        setMessages(nextMsgs);
+        syncToStore(nextMsgs, framing, gapMs, prefix, nextAlgo);
       },
     });
   };
@@ -404,7 +528,7 @@ export function ProtocolPage() {
         value: 0,
         valueFormat: "hex",
         hex: isHeader ? seg.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join(" ") : undefined,
-        desc: whole ? "整帧（固定报文，可直接发送）" : isHeader ? "帧头（固定）" : isLast && size <= 2 ? "高/低位（2 字节）" : `字段 ${i + 1}`,
+        desc: whole ? "整帧（固定报文）" : isHeader ? "帧头（固定）" : isLast && size <= 2 ? "数值（2 字节）" : `字段 ${i + 1}`,
       });
       off += size;
     }
@@ -415,8 +539,7 @@ export function ProtocolPage() {
     setMsgId(built.id);
     setSelectedId(built.fields[0].id);
     setSampleHex(builderSample);
-    setDirty(false);
-    syncToStore(nextMsgs, framing, gapMs, prefix, algorithm, builderSample);
+    syncToStore(nextMsgs, framing, gapMs, prefix, algorithm, checksumFrom, builderSample);
     setBuilderOpen(false);
   };
 
@@ -431,7 +554,6 @@ export function ProtocolPage() {
     const nextMsgs = [...messages, m];
     setMessages(nextMsgs);
     setMsgId(m.id);
-    setDirty(false);
     syncToStore(nextMsgs);
   };
 
@@ -440,37 +562,8 @@ export function ProtocolPage() {
     const rest = messages.filter((m) => m.id !== msgId);
     setMessages(rest);
     setMsgId(rest[0].id);
-    setDirty(false);
     syncToStore(rest);
   };
-
-  const persist = () => {
-    if (!active || !localProto) return;
-    updateProtocol(active.id, {
-      messages,
-      framing: localProto.framing,
-      checksum: localProto.checksum,
-      sampleFrame: sampleHex,
-    });
-    setDirty(false);
-  };
-
-  const save = () => {
-    if (!active || !localProto) return;
-    if (sample.length && rt && !rt.ok) {
-      setRoundTripFailed(true);
-      useStore.getState().setShowRoundTripModal(true);
-      return;
-    }
-    persist();
-  };
-
-  // 弹窗里点「强制保存」
-  useEffect(() => {
-    if (forceSaveSeq === 0) return;
-    persist();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [forceSaveSeq]);
 
   if (!active) {
     return (
@@ -488,7 +581,7 @@ export function ProtocolPage() {
               <EmptyState
                 icon={IC.protocolDoc}
                 title="还没有选中协议"
-                desc="在左侧产品树里点一个协议，或者新建一个（每个子产品可以有多个协议：心跳 / 上线 / 查询…）"
+                desc="在左侧工作区栏点一个协议，或者新建一个（或用右上角 AI 助手从文档导入）。"
               >
                 <button className="btn" onClick={() => void import("../lib/actions").then((m) => m.newProtocol())}>
                   <Icon cp={IC.plus} size={11} color="var(--t2)" />
@@ -502,12 +595,11 @@ export function ProtocolPage() {
     );
   }
 
-  /** 协议信息：改名称 / 版本号（协议版本统一管理） */
   const editMeta = () => {
     openDialog({
       kind: "form",
       title: "协议信息",
-      desc: "名称和版本会显示在页面标题、测试报告和导出的验收单里",
+      desc: "名称和版本会显示在页面标题、测试报告和终端解析列表里",
       fields: [
         { key: "name", label: "协议名称", value: active.name, placeholder: "如 起升PLC 控制协议" },
         { key: "version", label: "版本号", value: active.version, placeholder: "如 v3 / 2026.10" },
@@ -521,8 +613,6 @@ export function ProtocolPage() {
     });
   };
 
-  const subProduct = subProducts.find((s) => s.id === active.subProductId);
-
   return (
     <div className="page">
       {/* 头部 */}
@@ -530,33 +620,38 @@ export function ProtocolPage() {
         <div className="page-title-wrap">
           <div className="page-title">
             <span>{active.name}</span>
-            <span className="tag-mini" title="点击修改协议名称 / 版本" style={{ cursor: "pointer" }} onClick={editMeta}>{active.version}</span>
+            <span className="tag-mini" title="点击修改协议名称 / 版本" style={{ cursor: "pointer" }} onClick={editMeta}>
+              {active.version}
+            </span>
             {sample.length > 0 &&
               (rt?.ok ? (
                 <span className="pill green" style={{ height: 18 }}>
                   样例帧 round-trip 通过
                 </span>
               ) : (
-                <span className="pill amber" style={{ height: 18 }}>
-                  round-trip 未通过
+                <span className="pill amber" style={{ height: 18, cursor: "pointer" }} onClick={() => setShowRoundTripModal(true)}>
+                  round-trip 未通过（点此排查）
                 </span>
               ))}
-            {dirty && (
-              <span className="pill amber" style={{ height: 18 }}>
-                有未保存修改
+            {savedAt && (
+              <span className="tag-mini" style={{ color: "var(--green)" }}>
+                已自动保存 {savedAt}
               </span>
             )}
           </div>
           <div className="page-sub">
-            PDL · {fields.length} 字段 · {ALGORITHM_META[algorithm]?.label} ·{" "}
+            {fields.length} 字段 · {frameLen < 0 ? "变长帧" : `${frameLen} 字节`} · {ALGORITHM_META[algorithm]?.label} ·{" "}
             {FRAMING_MODES.find((f) => f.key === framing)?.label}分帧
-            {subProduct ? ` · 子产品「${subProduct.name}」` : ""}
           </div>
         </div>
         <div className="page-actions">
-          <button className="btn-primary" onClick={save}>
-            <Icon cp={IC.check} size={12} color="#fff" />
-            <span>保存</span>
+          <button className={debugOpen ? "btn btn-primary" : "btn"} onClick={() => setDebugOpen((v) => !v)}>
+            <Icon cp={IC.terminal} size={11} color={debugOpen ? "#fff" : "var(--accent)"} />
+            <span>{debugOpen ? "收起调试" : "调试发送"}</span>
+          </button>
+          <button className="btn" onClick={() => setShowRoundTripModal(true)} disabled={!sample.length} title="查看样例帧逐字节对比和算法识别">
+            <Icon cp={IC.search} size={11} color="var(--t2)" />
+            <span>校验详情</span>
           </button>
           <button className="btn" onClick={() => duplicateProtocol()}>
             <Icon cp={IC.split} size={11} color="var(--t2)" />
@@ -602,7 +697,6 @@ export function ProtocolPage() {
               </button>
             )}
             <span className="spacer" />
-            <span className="pdl-hint">「值」可直接填 DE 21 09 F6 60，长度会自动跟着变</span>
             <button
               className="btn sm"
               title="粘贴一帧真实报文，按字节切分成字段"
@@ -617,7 +711,7 @@ export function ProtocolPage() {
             </button>
             <button className="btn sm" onClick={addField}>
               <Icon cp={IC.plus} size={10} color="var(--t2)" />
-              <span>字段</span>
+              <span>添加字段</span>
             </button>
           </div>
 
@@ -626,8 +720,10 @@ export function ProtocolPage() {
               <span className="drag-handle" />
               <span className="c-off">偏移</span>
               <span className="c-fname">字段名</span>
+              <span className="c-ftype">类型</span>
               <span className="c-fsize">长度</span>
-              <span className="c-fvalue">值</span>
+              <span className="c-forder" title="1字节无大小端；长度 ≥ 2 的数值字段可选大端(高前)/小端(低前)">大小端 / 格式</span>
+              <span className="c-fvalue">默认值 / 枚举</span>
               <span className="c-fdesc">说明</span>
               <span className="c-fmore" />
             </div>
@@ -635,7 +731,7 @@ export function ProtocolPage() {
             {fields.length === 0 && (
               <div className="pdl-empty">
                 <div className="empty-title">这个协议还没有字段</div>
-                <div className="empty-desc">按你自己的协议来：把一帧真实报文粘进来自动切分，或者手动加字段（名称 + 长度 + 值）。</div>
+                <div className="empty-desc">把一帧真实报文粘进来按字节切分，或者手动加字段。</div>
                 <div className="row gap-8" style={{ marginTop: 10 }}>
                   <button
                     className="btn"
@@ -689,80 +785,225 @@ export function ProtocolPage() {
                 }}
                 onClick={() => setSelectedId(f.id)}
               >
-                <span className="drag-handle" title="拖动排序">
+                <span className="drag-handle" title="拖动调整顺序">
                   <span className="grip">⠿</span>
                 </span>
                 <span className="pdl-cell c-off">{f.offset < 0 ? "—" : f.offset}</span>
 
                 <span className="c-fname">
                   <input className="cell-input" value={f.name} onChange={(e) => updateField(f.id, { name: e.target.value })} />
-                  {(f.type !== "uint" || f.enumMap) && (
-                    <span
-                      className={f.type === "crc" ? "type-pill crc" : f.enumMap ? "type-pill enum" : "type-pill"}
-                      title={f.enumMap ? enumToText(f.enumMap) : f.type === "crc" ? `校验：${ALGORITHM_META[algorithm]?.label}` : f.type}
-                    >
-                      {f.enumMap ? "枚举" : f.type === "crc" ? `crc·${algorithm.replace("CRC16/", "").replace("CRC8/", "8/")}` : f.type}
-                    </span>
-                  )}
+                </span>
+
+                <span className="c-ftype">
+                  <select
+                    className="cell-select"
+                    style={{ width: "100%", height: 22, fontSize: 10 }}
+                    value={f.type}
+                    onChange={(e) => {
+                      const nextType = e.target.value as PdlField["type"];
+                      const patch: Partial<PdlField> = { type: nextType };
+                      if (nextType === "crc") {
+                        patch.size = ALGORITHM_META[algorithm]?.size ?? f.size;
+                        patch.hex = undefined;
+                        if (patch.size > 1 && !f.byteOrder) patch.byteOrder = "BADC";
+                      }
+                      updateField(f.id, patch);
+                    }}
+                  >
+                    {TYPE_OPTIONS.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
                 </span>
 
                 <span className="c-fsize">
                   <input
                     className="cell-input num"
                     value={f.sizeExpr ?? String(f.size)}
-                    title={f.sizeExpr ? "长度由表达式算出" : "固定字节数"}
+                    title={f.sizeExpr ? "长度由表达式算出" : "固定字节数（≥2 字节可配置大小端）"}
                     onChange={(e) => {
                       const raw = e.target.value.trim();
-                      if (/^\d+$/.test(raw)) updateField(f.id, { size: Math.max(1, Number(raw)), sizeExpr: undefined });
-                      else updateField(f.id, { sizeExpr: raw || undefined });
+                      if (/^\d+$/.test(raw)) {
+                        const nextSize = Math.max(1, Number(raw));
+                        updateField(f.id, {
+                          size: nextSize,
+                          sizeExpr: undefined,
+                          ...(nextSize > 1 && !f.byteOrder ? { byteOrder: "ABCD" } : {}),
+                        });
+                      } else {
+                        updateField(f.id, { sizeExpr: raw || undefined });
+                      }
                     }}
                   />
                 </span>
 
-                <span className="c-fvalue">
+                <span className="c-forder" onClick={(e) => e.stopPropagation()}>
+                  {f.type === "bytes" || f.hex !== undefined ? (
+                    <span className="tag-mini" style={{ fontSize: 9, color: "var(--t4)" }} title="固定字节按书写顺序原样发送">
+                      按字节序
+                    </span>
+                  ) : f.size > 1 || (f.sizeExpr && f.type !== "crc") ? (
+                    <select
+                      className="cell-select"
+                      style={{ width: "100%", height: 22, fontSize: 10 }}
+                      value={f.byteOrder ?? (f.type === "crc" ? "BADC" : "ABCD")}
+                      title="大端(高前): 0x1234 → 12 34；小端(低前): 0x1234 → 34 12"
+                      onChange={(e) => updateField(f.id, { byteOrder: e.target.value as ByteOrder })}
+                    >
+                      <option value="ABCD">大端 (高前)</option>
+                      <option value="DCBA">小端 (低前)</option>
+                      {(f.size >= 4 || f.byteOrder === "BADC" || f.type === "crc") && (
+                        <option value="BADC">{f.size === 2 ? "小端 (BADC)" : "BADC"}</option>
+                      )}
+                      {(f.size >= 4 || f.byteOrder === "CDAB") && <option value="CDAB">CDAB</option>}
+                    </select>
+                  ) : f.type !== "crc" ? (
+                    <button
+                      className="pdbg-fmt"
+                      style={{ marginLeft: 0, width: "100%", height: 22, fontSize: 9 }}
+                      title="当前 1 字节无大小端；把【长度】改为 2 或 4 即可切换大端/小端。点击切换 HEX/10进制"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        updateField(f.id, { valueFormat: f.valueFormat === "hex" ? "dec" : "hex" });
+                      }}
+                    >
+                      1B · {f.valueFormat === "dec" ? "10进制" : "HEX"}
+                    </button>
+                  ) : (
+                    <span className="tag-mini" style={{ fontSize: 9, color: "var(--green)" }}>1B 校验</span>
+                  )}
+                </span>
+
+                <span className="c-fvalue" onClick={(e) => e.stopPropagation()}>
                   {f.valueExpr || f.auto ? (
                     <span className="pdbg-fixed" title={f.auto ? "自动 = 整帧长度" : `自动计算：${f.valueExpr}`} style={{ width: "100%" }}>
                       {f.auto ? "自动 整帧长度" : `自动 ${f.valueExpr}`}
                     </span>
+                  ) : f.type === "crc" ? (
+                    <span className="pdbg-fixed" style={{ width: "100%", color: "var(--green)" }}>
+                      {algorithm.replace("CRC16/", "")}
+                    </span>
+                  ) : f.enumMap && Object.keys(f.enumMap).length > 0 ? (
+                    (() => {
+                      const enumEntries = Object.entries(f.enumMap)
+                        .map(([k, v]) => [Number(k), v] as const)
+                        .filter(([k]) => Number.isFinite(k))
+                        .sort((a, b) => a[0] - b[0]);
+                      const curNum = Number(f.value ?? 0) || 0;
+                      const fmtBase: "hex" | "dec" = f.valueFormat === "dec" ? "dec" : "hex";
+                      const padLen = Math.max(2, (f.size || 1) * 2);
+                      return f.enumMulti ? (
+                        <div className="enum-multi-wrap" onMouseDown={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="enum-multi-trigger"
+                            title="多选叠加枚举：点击勾选多个选项（例如 1+2=3）"
+                            onClick={() => setMultiOpenId((id) => (id === f.id ? "" : f.id))}
+                          >
+                            <span className="txt">
+                              {formatEnumValue(curNum, f.enumMap, true, f.size || 1, fmtBase)}
+                            </span>
+                            <span>▾</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="enum-cfg-btn"
+                            title="编辑枚举选项 / 多选叠加"
+                            onClick={() => openEnumEditor(f)}
+                          >
+                            设枚举
+                          </button>
+                          {multiOpenId === f.id && (
+                            <div className="enum-multi-pop" onMouseDown={(e) => e.stopPropagation()}>
+                              <div className="enum-multi-pop-head">
+                                <span>
+                                  多选叠加 · 总值 {curNum} (0x{curNum.toString(16).toUpperCase().padStart(padLen, "0")})
+                                </span>
+                                <span style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                                  <button
+                                    type="button"
+                                    className="link-btn"
+                                    onClick={() => updateField(f.id, { value: 0, hex: undefined })}
+                                  >
+                                    清零
+                                  </button>
+                                  <button type="button" className="enum-cfg-btn" onClick={() => setMultiOpenId("")}>
+                                    完成
+                                  </button>
+                                </span>
+                              </div>
+                              <div className="enum-multi-list">
+                                {enumEntries.map(([k, label]) => {
+                                  const checked = k === 0 ? curNum === 0 : (curNum & k) === k;
+                                  return (
+                                    <label key={k} className={checked ? "enum-multi-opt checked" : "enum-multi-opt"}>
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() => {
+                                          const nextVal = k === 0 ? 0 : checked ? curNum & ~k : curNum | k;
+                                          updateField(f.id, { value: nextVal, hex: undefined });
+                                        }}
+                                      />
+                                      <span className="num" style={{ minWidth: 34, color: "var(--accent)", fontWeight: 600 }}>
+                                        {fmtBase === "hex"
+                                          ? `0x${k.toString(16).toUpperCase().padStart(2, "0")}`
+                                          : String(k)}
+                                      </span>
+                                      <span style={{ flex: 1 }}>{label}</span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="enum-multi-wrap">
+                          <select
+                            className="cell-select"
+                            style={{ flex: 1, minWidth: 0, height: 22, fontSize: 10 }}
+                            value={String(curNum)}
+                            onChange={(e) => updateField(f.id, { value: Number(e.target.value), hex: undefined })}
+                          >
+                            {!enumEntries.some(([k]) => k === curNum) && (
+                              <option value={String(curNum)}>{curNum} (当前值)</option>
+                            )}
+                            {enumEntries.map(([k, label]) => (
+                              <option key={k} value={String(k)}>
+                                {fmtBase === "hex"
+                                  ? `${k.toString(16).toUpperCase().padStart(padLen, "0")} ${label}`
+                                  : `${k} ${label}`}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className="enum-cfg-btn"
+                            title="编辑枚举选项 / 切换多选 1+2=3"
+                            onClick={() => openEnumEditor(f)}
+                          >
+                            设枚举
+                          </button>
+                        </div>
+                      );
+                    })()
+                  ) : f.type === "enum" ? (
+                    <div className="enum-multi-wrap">
+                      <FieldValueInput field={f} onCommit={(patch) => updateField(f.id, patch)} />
+                      <button
+                        type="button"
+                        className="enum-cfg-btn"
+                        title="设置枚举选项（支持 1+2=3 多选叠加）"
+                        onClick={() => openEnumEditor(f)}
+                      >
+                        设枚举
+                      </button>
+                    </div>
                   ) : (
-                    <input
-                      className="cell-input"
-                      value={
-                        f.hex !== undefined
-                          ? f.hex
-                          : f.valueFormat === "hex"
-                            ? Number(f.value ?? 0).toString(16).toUpperCase().padStart(Math.max(2, (f.size || 1) * 2), "0")
-                            : String(f.value ?? "")
-                      }
-                      title={f.valueFormat === "hex" ? "十六进制填写，如 0A" : "随便填：十进制、0x 十六进制、或 DE 21 09 F6 60 这样的字节串"}
-                      placeholder={f.valueFormat === "hex" ? "0A" : "0 / 0x1F / DE 21 09 F6 60"}
-                      onFocus={(e) => e.currentTarget.select()}
-                      onChange={(e) => {
-                        const s = e.target.value.trim();
-                        if (!s) {
-                          updateField(f.id, { value: 0, hex: undefined });
-                          return;
-                        }
-                        if (f.valueFormat === "hex" && /^[0-9a-fA-F]+$/.test(s)) {
-                          updateField(f.id, { value: parseInt(s, 16) || 0, hex: undefined });
-                          return;
-                        }
-                        const looksHex = f.type === "bytes" || /\s/.test(s) || /[a-fA-F]/.test(s);
-                        if (looksHex && /^[0-9a-fA-F\s]+$/.test(s)) {
-                          const clean = s.replace(/\s/g, "");
-                          const bytes = Math.floor(clean.length / 2);
-                          updateField(f.id, {
-                            hex: s.toUpperCase(),
-                            value: 0,
-                            ...(f.sizeExpr || bytes < 1 ? {} : { size: bytes }),
-                          });
-                        } else if (/^0x[0-9a-fA-F]+$/i.test(s)) {
-                          updateField(f.id, { value: Number(s), hex: undefined });
-                        } else {
-                          updateField(f.id, { value: Number(s) || 0, hex: undefined });
-                        }
-                      }}
-                    />
+                    <FieldValueInput field={f} onCommit={(patch) => updateField(f.id, patch)} />
                   )}
                 </span>
 
@@ -770,21 +1011,40 @@ export function ProtocolPage() {
                   <input
                     className="cell-input"
                     value={f.desc ?? ""}
-                    placeholder={f.enumMap ? `枚举：${enumToText(f.enumMap)}` : "说明"}
+                    placeholder={
+                      f.enumMap
+                        ? `枚举${f.enumMulti ? "(多选)" : ""}：${enumToText(f.enumMap)}`
+                        : f.type === "enum"
+                          ? "点左侧「设枚举」配置选项"
+                          : "说明"
+                    }
                     title={f.enumMap ? enumToText(f.enumMap) : ""}
                     onChange={(e) => updateField(f.id, { desc: e.target.value })}
                   />
                 </span>
 
-                <span className="c-fmore" style={{ gap: 2 }}>
-                  {(f.sizeExpr || f.offsetExpr || f.expect !== undefined || f.hex) && (
+                <span className="c-fmore">
+                  {f.type !== "crc" && f.type !== "bytes" && !f.enumMap && f.type !== "enum" && (
+                    <button
+                      className="mv-btn"
+                      title="设置枚举选项（支持 1+2=3 多选叠加）"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openEnumEditor(f);
+                      }}
+                    >
+                      <span style={{ fontSize: 9, fontWeight: 600, color: "var(--accent)" }}>枚</span>
+                    </button>
+                  )}
+                  {(f.sizeExpr || f.offsetExpr || f.enumMap || f.bits || f.hex) && (
                     <span
                       className="fx-badge"
                       title={[
                         f.hex ? `固定 ${f.hex}` : "",
+                        f.enumMap ? `枚举${f.enumMulti ? "(多选)" : ""} ${enumToText(f.enumMap)}` : "",
+                        f.bits ? `位段 ${f.bits}` : "",
                         f.sizeExpr ? `变长 ${f.sizeExpr}` : "",
                         f.offsetExpr ? `偏移 ${f.offsetExpr}` : "",
-                        f.expect !== undefined ? `校验 0x${f.expect.toString(16).toUpperCase()}` : "",
                       ]
                         .filter(Boolean)
                         .join(" · ")}
@@ -794,10 +1054,10 @@ export function ProtocolPage() {
                   )}
                   <button
                     className="mv-btn"
-                    title="字段设置（类型 / 校验算法 / 枚举 / 变长）"
+                    title="高级设置（表达式 / 枚举 / 位段 / 固定HEX）"
                     onClick={(e) => {
                       e.stopPropagation();
-                      editField(f);
+                      editFieldAdvanced(f);
                     }}
                   >
                     <Icon cp={IC.settings} size={10} color="var(--t3)" />
@@ -826,7 +1086,7 @@ export function ProtocolPage() {
 
             <div className="pdl-add-row" onClick={addField}>
               <Icon cp={IC.plus} size={11} color="var(--t3)" />
-              <span>添加字段 · 类型 / 校验算法 / 枚举 等设置在每行的 ⚙ 里</span>
+              <span>添加字段 · 长度 ≥2 可设大小端，类型选 enum 或点「枚」可设多选枚举 (1+2=3)</span>
             </div>
           </div>
         </div>
@@ -835,8 +1095,32 @@ export function ProtocolPage() {
         <div className="pdl-side">
           <div className="pdl-card">
             <div className="pdl-card-head">
-              <span className="pdl-card-title">分帧</span>
-              <span className="pdl-card-note">可组合</span>
+              <span className="pdl-card-title">大小端（多字节字节序）</span>
+              <span className="spacer" />
+              <span className="tag-mini">
+                {fields.filter((f) => (f.size > 1 || f.sizeExpr) && f.type !== "crc" && f.type !== "bytes" && f.hex === undefined).length} 个多字节
+              </span>
+            </div>
+            <div style={{ padding: "8px 10px 10px", fontSize: 10, color: "var(--t3)", lineHeight: 1.55 }}>
+              <div>• 1 字节字段无大小端；把字段「长度」设为 <b>2 或 4</b> 后，可在左侧「大小端 / 格式」列单独选择。</div>
+              <div style={{ marginTop: 3, color: "var(--t2)" }}>
+                例 <b>0x1234</b>：大端(高前)=<code className="num">12 34</code>，小端(低前)=<code className="num">34 12</code>
+              </div>
+              <div className="row gap-6" style={{ marginTop: 8 }}>
+                <button className="btn sm" style={{ flex: 1 }} onClick={() => applyEndianToAll("ABCD")}>
+                  全部设为大端 (高前)
+                </button>
+                <button className="btn sm" style={{ flex: 1 }} onClick={() => applyEndianToAll("DCBA")}>
+                  全部设为小端 (低前)
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="pdl-card">
+            <div className="pdl-card-head">
+              <span className="pdl-card-title">分帧方式</span>
+              <span className="pdl-card-note">接收断帧</span>
             </div>
             <div className="seg">
               {FRAMING_MODES.map((m) => (
@@ -890,10 +1174,10 @@ export function ProtocolPage() {
               <span className="pdl-card-title">校验算法</span>
               <span className="spacer" />
               <span className="pill green" style={{ height: 15 }}>
-                双向解包/组包
+                {ALGORITHM_META[algorithm]?.size ?? 1} 字节
               </span>
             </div>
-            <div className="alg-chips" style={{ maxHeight: 120, overflowY: "auto" }}>
+            <div className="alg-chips" style={{ maxHeight: 130, overflowY: "auto" }}>
               {ALGORITHM_GROUPS.map((g) => (
                 <div key={g.group} style={{ display: "flex", flexWrap: "wrap", gap: 4, width: "100%" }}>
                   <span style={{ fontSize: 8, color: "var(--t5)", width: "100%", marginTop: 2 }}>{g.group}</span>
@@ -913,44 +1197,38 @@ export function ProtocolPage() {
                 </div>
               ))}
             </div>
-            <div style={{ fontSize: 9, color: "var(--t4)", padding: "4px 10px 8px", lineHeight: 1.5 }}>
-              {ALGORITHM_META[algorithm]?.label} · {ALGORITHM_META[algorithm]?.formula} · 占 {ALGORITHM_META[algorithm]?.size} 字节
+            <div className="field-line" style={{ padding: "4px 10px" }}>
+              <span className="k" title="从第几字节开始参与校验计算（例如跳过 2 字节帧头就填 2）">校验起点</span>
+              <span className="input-box">
+                <input
+                  type="number"
+                  className="num"
+                  min={0}
+                  value={checksumFrom}
+                  onChange={(e) => {
+                    const v = Math.max(0, Number(e.target.value) || 0);
+                    setChecksumFrom(v);
+                    syncToStore(messages, framing, gapMs, prefix, algorithm, v);
+                  }}
+                />
+                <span className="unit">字节起</span>
+              </span>
             </div>
-          </div>
-
-          <div className="pdl-card">
-            <div className="pdl-card-head">
-              <Icon cp={IC.list} size={11} color="var(--t3)" />
-              <span className="pdl-card-title">字节序 · 四选一</span>
-              <span className="pdl-card-note">{fields.find((f) => f.id === selectedId)?.name ?? "先选字段"}</span>
-            </div>
-            <div className="order-grid">
-              {(["ABCD", "BADC", "CDAB", "DCBA"] as ByteOrder[]).map((o) => {
-                const sel = fields.find((f) => f.id === selectedId);
-                return (
-                  <button
-                    key={o}
-                    className={sel?.byteOrder === o ? "order-btn active" : "order-btn"}
-                    onClick={() => sel && updateField(sel.id, { byteOrder: o })}
-                  >
-                    <span>{o}</span>
-                    <span className="order-sub">
-                      {o === "ABCD" ? "大端" : o === "BADC" ? "字节交换" : o === "CDAB" ? "字交换" : "小端"}
-                    </span>
-                  </button>
-                );
-              })}
+            <div style={{ fontSize: 9, color: "var(--t4)", padding: "0 10px 8px", lineHeight: 1.5 }}>
+              {ALGORITHM_META[algorithm]?.label} · {ALGORITHM_META[algorithm]?.formula}
             </div>
           </div>
 
           <div className="pdl-card">
             <div className="pdl-card-head">
               <Icon cp={IC.search} size={11} color="var(--t3)" />
-              <span className="pdl-card-title">样例帧 round-trip</span>
+              <span className="pdl-card-title">样例帧验证</span>
               <span className="spacer" />
-              <button className="mini-btn" onClick={save}>
-                保存前强制
-              </button>
+              {sample.length > 0 && (
+                <button className="mini-btn" style={{ height: 20, fontSize: 9, padding: "0 6px" }} onClick={() => setShowRoundTripModal(true)}>
+                  逐字节对比
+                </button>
+              )}
             </div>
             <div className="field-line" style={{ padding: "6px 10px 0" }}>
               <span className="input-box" style={{ flex: 1 }}>
@@ -960,14 +1238,14 @@ export function ProtocolPage() {
                   onChange={(e) => {
                     const val = e.target.value;
                     setSampleHex(val);
-                    syncToStore(messages, framing, gapMs, prefix, algorithm, val);
+                    syncToStore(messages, framing, gapMs, prefix, algorithm, checksumFrom, val);
                   }}
                 />
               </span>
             </div>
             <div style={{ padding: "6px 10px 10px", fontSize: 9, lineHeight: 1.6 }}>
               {!sample.length ? (
-                <span style={{ color: "var(--t4)" }}>填一帧样例才能校验 round-trip；不填也可以保存</span>
+                <span style={{ color: "var(--t4)" }}>填一帧真实样例可自动比对字段与穷举校验算法</span>
               ) : rt ? (
                 <>
                   <div style={{ color: "var(--t3)" }}>
@@ -976,7 +1254,7 @@ export function ProtocolPage() {
                   {rt.ok ? (
                     <div className="result-ok" style={{ marginTop: 4 }}>
                       <Icon cp={IC.check} size={10} color="var(--green)" />
-                      <span>逐字节一致 · 允许保存</span>
+                      <span>逐字节一致 · 验证通过</span>
                     </div>
                   ) : (
                     <div className="result-bad" style={{ marginTop: 4 }}>
@@ -988,8 +1266,22 @@ export function ProtocolPage() {
                     </div>
                   )}
                   {crcGuess.length > 0 && (
-                    <div style={{ marginTop: 4, color: "var(--t3)" }}>
-                      样例帧匹配算法：{crcGuess.map((g) => g.alg).join(" / ")}
+                    <div style={{ marginTop: 6, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
+                      <span style={{ color: "var(--t3)" }}>命中算法：</span>
+                      {crcGuess.map((g) => (
+                        <button
+                          key={g.alg}
+                          className={g.alg === algorithm ? "alg-chip active" : "alg-chip"}
+                          title="点击直接应用该算法"
+                          onClick={() => {
+                            const a = g.alg as ChecksumAlgorithm;
+                            setAlgorithm(a);
+                            syncToStore(messages, framing, gapMs, prefix, a);
+                          }}
+                        >
+                          {g.alg}
+                        </button>
+                      ))}
                     </div>
                   )}
                 </>
@@ -1001,8 +1293,225 @@ export function ProtocolPage() {
         </div>
       </div>
 
-      {/* 调试发送 */}
-      {msg && localProto && <ProtocolDebug proto={localProto} msg={msg} />}
+      {/* 可折叠调试发送面板 */}
+      {debugOpen && msg && localProto && <ProtocolDebug proto={localProto} msg={msg} />}
+
+      {/* 可视化枚举编辑器（支持 1+2=3 多选叠加） */}
+      {enumEditor && (() => {
+        const draftMap: Record<number, string> = {};
+        for (const r of enumEditor.rows) {
+          const k = parseEnumKeyInput(r.keyText);
+          if (k !== null && r.label.trim()) draftMap[k] = r.label.trim();
+        }
+        const draftEntries = Object.entries(draftMap)
+          .map(([k, v]) => [Number(k), v] as const)
+          .sort((a, b) => a[0] - b[0]);
+        return (
+          <div className="modal-mask" onClick={() => setEnumEditor(null)}>
+            <div className="modal" style={{ width: 560 }} onClick={(e) => e.stopPropagation()}>
+              <div className="modal-head">
+                <span className="modal-icon" style={{ background: "var(--bg-blue)" }}>
+                  <Icon cp={IC.protocol} size={12} color="var(--accent)" />
+                </span>
+                <div style={{ flex: 1 }}>
+                  <div className="modal-title">枚举设置 · {enumEditor.fieldName}</div>
+                  <div className="modal-sub">
+                    数值支持填 1、2、4（十进制）或 0x01、0x60（十六进制）；开启多选可按位权相加组合（如 1+2=3）
+                  </div>
+                </div>
+                <button className="modal-close" onClick={() => setEnumEditor(null)}>
+                  <Icon cp={IC.close} size={13} color="var(--t3)" />
+                </button>
+              </div>
+              <div className="modal-body" style={{ maxHeight: "65vh", overflowY: "auto" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    padding: "8px 10px",
+                    background: enumEditor.multi ? "var(--bg-blue)" : "var(--bg-panel-2)",
+                    border: `1px solid ${enumEditor.multi ? "var(--accent)" : "var(--line-2)"}`,
+                    borderRadius: 6,
+                  }}
+                >
+                  <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 12, fontWeight: 600, color: "var(--t1)" }}>
+                    <input
+                      type="checkbox"
+                      checked={enumEditor.multi}
+                      onChange={(e) => setEnumEditor((st) => (st ? { ...st, multi: e.target.checked } : st))}
+                    />
+                    <span>支持多选叠加（如 1 + 2 = 3）</span>
+                  </label>
+                  <span className="spacer" />
+                  <button
+                    type="button"
+                    className="btn sm"
+                    title="快速生成按位叠加的选项值 1, 2, 4, 8"
+                    onClick={() =>
+                      setEnumEditor((st) =>
+                        st
+                          ? {
+                              ...st,
+                              multi: true,
+                              rows: [
+                                { keyText: "1", label: st.rows[0]?.label || "选项A (Bit0)" },
+                                { keyText: "2", label: st.rows[1]?.label || "选项B (Bit1)" },
+                                { keyText: "4", label: st.rows[2]?.label || "选项C (Bit2)" },
+                                { keyText: "8", label: st.rows[3]?.label || "选项D (Bit3)" },
+                              ],
+                              previewVal: 3,
+                            }
+                          : st,
+                      )
+                    }
+                  >
+                    一键位权 (1,2,4,8)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() =>
+                      setEnumEditor((st) => {
+                        if (!st) return st;
+                        const nums = st.rows.map((r) => parseEnumKeyInput(r.keyText)).filter((n): n is number => n !== null);
+                        const nextKey = st.multi
+                          ? String(nums.length === 0 ? 1 : Math.pow(2, Math.max(0, Math.floor(Math.log2(Math.max(1, ...nums))) + 1)))
+                          : String(nums.length === 0 ? 0 : Math.max(...nums) + 1);
+                        return { ...st, rows: [...st.rows, { keyText: nextKey, label: `选项${st.rows.length + 1}` }] };
+                      })
+                    }
+                  >
+                    + 添加行
+                  </button>
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+                  {enumEditor.rows.map((row, idx) => {
+                    const parsed = parseEnumKeyInput(row.keyText);
+                    return (
+                      <div key={idx} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <span className="input-box" style={{ width: 92 }}>
+                          <input
+                            value={row.keyText}
+                            placeholder="1 或 0x01"
+                            onChange={(e) =>
+                              setEnumEditor((st) =>
+                                st
+                                  ? {
+                                      ...st,
+                                      rows: st.rows.map((r, ri) => (ri === idx ? { ...r, keyText: e.target.value } : r)),
+                                    }
+                                  : st,
+                              )
+                            }
+                          />
+                        </span>
+                        <span className="tag-mini num" style={{ minWidth: 74, textAlign: "center", color: parsed === null ? "var(--red)" : "var(--t3)" }}>
+                          {parsed === null ? "无效值" : `${parsed} / 0x${parsed.toString(16).toUpperCase().padStart(2, "0")}`}
+                        </span>
+                        <span className="input-box" style={{ flex: 1 }}>
+                          <input
+                            value={row.label}
+                            placeholder="选项名称（如 启动 / 报警A）"
+                            onChange={(e) =>
+                              setEnumEditor((st) =>
+                                st
+                                  ? {
+                                      ...st,
+                                      rows: st.rows.map((r, ri) => (ri === idx ? { ...r, label: e.target.value } : r)),
+                                    }
+                                  : st,
+                              )
+                            }
+                          />
+                        </span>
+                        <button
+                          type="button"
+                          className="mv-btn"
+                          title="删除此项"
+                          onClick={() =>
+                            setEnumEditor((st) =>
+                              st ? { ...st, rows: st.rows.filter((_, ri) => ri !== idx) } : st,
+                            )
+                          }
+                        >
+                          <Icon cp={IC.trash} size={11} color="var(--red)" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {enumEditor.multi && draftEntries.length > 0 && (
+                  <div
+                    style={{
+                      marginTop: 6,
+                      padding: "8px 10px",
+                      background: "var(--bg-panel-2)",
+                      border: "1px solid var(--line-2)",
+                      borderRadius: 6,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ fontSize: 10, color: "var(--t3)", fontWeight: 600 }}>
+                      叠加效果试选（点击体验 1+2=3 组合）：
+                    </div>
+                    <div className="enum-chip-group">
+                      {draftEntries.map(([k, lbl]) => {
+                        const checked = k === 0 ? enumEditor.previewVal === 0 : (enumEditor.previewVal & k) === k;
+                        return (
+                          <button
+                            key={k}
+                            type="button"
+                            className={checked ? "enum-chip checked" : "enum-chip"}
+                            onClick={() =>
+                              setEnumEditor((st) => {
+                                if (!st) return st;
+                                const nextVal = k === 0 ? 0 : checked ? st.previewVal & ~k : st.previewVal | k;
+                                return { ...st, previewVal: nextVal };
+                              })
+                            }
+                          >
+                            <span>{checked ? "☑" : "☐"}</span>
+                            <span>{k} {lbl}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--t1)" }}>
+                      当前组合值：<b className="num" style={{ color: "var(--accent)" }}>{formatEnumValue(enumEditor.previewVal, draftMap, true, 1, "dec")}</b>
+                      <span style={{ color: "var(--t3)", marginLeft: 8 }}>
+                        (HEX: 0x{enumEditor.previewVal.toString(16).toUpperCase().padStart(2, "0")})
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+              <div className="modal-foot">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    updateField(enumEditor.fieldId, { enumMap: undefined, enumMulti: undefined });
+                    setEnumEditor(null);
+                  }}
+                >
+                  清空枚举
+                </button>
+                <span className="spacer" />
+                <button type="button" className="btn" onClick={() => setEnumEditor(null)}>取消</button>
+                <button type="button" className="btn-primary" onClick={saveEnumEditor}>
+                  <Icon cp={IC.check} size={12} color="#fff" />
+                  <span>保存枚举</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 从样例帧建 */}
       {builderOpen && (
@@ -1071,7 +1580,7 @@ export function ProtocolPage() {
           协议 {active.version} · {fields.length} 字段 · {frameLen < 0 ? "变长帧" : `${frameLen} 字节帧长`}
         </span>
         <span>·</span>
-        <span style={{ color: dirty ? "var(--amber)" : "var(--green)" }}>{dirty ? "有未保存修改" : "已保存"}</span>
+        <span style={{ color: "var(--green)" }}>改动自动保存</span>
         <span className="right">
           <button className="mini-btn" onClick={() => setView("terminal")}>
             去终端收发

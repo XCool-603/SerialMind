@@ -20,8 +20,3 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
 
 // 启动时初始化 SQLite 并载入工作区
 void useStore.getState().init();
-
-// 规则引擎心跳：200ms 评估一次触发器（真发帧、真计数）
-setInterval(() => {
-  useStore.getState().tickRules();
-}, 200);

@@ -69,7 +69,7 @@ export function SuitePage() {
                       <tr
                         key={s.id}
                         onClick={() => setActiveSuite(s.id)}
-                        style={s.id === activeSuiteId ? { background: "#16233a" } : undefined}
+                        style={s.id === activeSuiteId ? { background: "var(--bg-blue)" } : undefined}
                       >
                         <td className="name">
                           <span className="row gap-6">
@@ -193,9 +193,9 @@ export function ReportPage() {
       )
       .join("");
     const html = `<!doctype html><meta charset="utf-8"><title>SerialMind 报告</title>
-<style>body{font-family:system-ui,sans-serif;background:#0a0e13;color:#e6edf3;padding:24px}
-table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #243040;padding:8px;text-align:left}
-th{color:#8b98a8;font-weight:500}h1{font-size:18px}</style>
+<style>body{font-family:system-ui,sans-serif;background:#f4f7fc;color:#162032;padding:24px}
+table{border-collapse:collapse;width:100%;font-size:13px;background:#fff;border-radius:8px;overflow:hidden}td,th{border-bottom:1px solid #e2e8f0;padding:8px;text-align:left}
+th{color:#475569;font-weight:600;background:#f8fafd}h1{font-size:18px;color:#1e40af}</style>
 <h1>SerialMind 运行报告</h1>
 <p>生成时间 ${new Date().toLocaleString()} · 共 ${total} 条 · 通过 ${passed} · 失败 ${failed} · 通过率 ${rate.toFixed(1)}%</p>
 <table><thead><tr><th></th><th>用例</th><th>套件</th><th>耗时</th><th>失败原因</th></tr></thead><tbody>${rows}</tbody></table>`;

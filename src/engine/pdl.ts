@@ -30,6 +30,8 @@ export interface PdlField {
   value?: number | string;
   desc?: string;
   enumMap?: Record<number, string>;
+  /** 是否支持多选叠加（按位掩码组合，如 1+2=3） */
+  enumMulti?: boolean;
   scale?: number;
   unit?: string;
   /** 值的显示/输入格式：十进制或十六进制（如 len 显示成 0A） */

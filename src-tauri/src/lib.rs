@@ -7,17 +7,17 @@ use serde::Serialize;
 use serialport::{SerialPort, SerialPortType};
 use tauri::{AppHandle, Emitter, State};
 
-/// 串口句柄状态：写句柄留在状态里，读句柄移交给独立读线程
+/// 串口句柄状态：写句柄留在状态里，读线程持有独立存活标志避免切口竞争
 struct SerialState {
     port: Mutex<Option<Box<dyn SerialPort>>>,
-    alive: Arc<AtomicBool>,
+    alive: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl Default for SerialState {
     fn default() -> Self {
         Self {
             port: Mutex::new(None),
-            alive: Arc::new(AtomicBool::new(false)),
+            alive: Mutex::new(None),
         }
     }
 }
@@ -114,11 +114,15 @@ fn open_port(
     parity: Option<String>,
     flow_control: Option<String>,
 ) -> Result<String, String> {
-    // 先关掉旧连接
-    state.alive.store(false, Ordering::SeqCst);
+    // 先停掉旧读线程并关掉旧连接
+    if let Ok(mut flag_guard) = state.alive.lock() {
+        if let Some(old_flag) = flag_guard.take() {
+            old_flag.store(false, Ordering::SeqCst);
+        }
+    }
     {
         let mut guard = state.port.lock().map_err(|e| e.to_string())?;
-        if let Some(mut old) = guard.take() {
+        if let Some(old) = guard.take() {
             let _ = old.clear(ClearBuffer::All);
         }
     }
@@ -160,12 +164,15 @@ fn open_port(
         *guard = Some(port);
     }
 
-    state.alive.store(true, Ordering::SeqCst);
-    let alive = state.alive.clone();
+    let alive = Arc::new(AtomicBool::new(true));
+    if let Ok(mut flag_guard) = state.alive.lock() {
+        *flag_guard = Some(alive.clone());
+    }
     let port_name = path.clone();
 
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
+        let mut unexpected_close = false;
         while alive.load(Ordering::SeqCst) {
             match reader.read(&mut buf) {
                 Ok(0) => {}
@@ -174,10 +181,15 @@ fn open_port(
                 }
                 Err(ref e) if e.kind() == ErrorKind::TimedOut => {}
                 Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => break,
+                Err(_) => {
+                    unexpected_close = true;
+                    break;
+                }
             }
         }
-        let _ = app.emit("serial://closed", port_name);
+        if unexpected_close && alive.load(Ordering::SeqCst) {
+            let _ = app.emit("serial://closed", port_name);
+        }
     });
 
     Ok(path)
@@ -194,7 +206,11 @@ fn write_port(state: State<'_, SerialState>, data: Vec<u8>) -> Result<(), String
 
 #[tauri::command]
 fn close_port(state: State<'_, SerialState>) -> Result<(), String> {
-    state.alive.store(false, Ordering::SeqCst);
+    if let Ok(mut flag_guard) = state.alive.lock() {
+        if let Some(old_flag) = flag_guard.take() {
+            old_flag.store(false, Ordering::SeqCst);
+        }
+    }
     let mut guard = state.port.lock().map_err(|e| e.to_string())?;
     *guard = None;
     Ok(())

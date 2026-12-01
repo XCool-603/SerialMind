@@ -47,44 +47,44 @@
   unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF00-FFEF;
 }
 :root {
-  /* 背景层级 */
-  --bg-base: #0a0e13;
-  --bg-app: #0c1219;
-  --bg-panel: #101821;
-  --bg-panel-2: #141c26;
-  --bg-panel-3: #1b2634;
-  --bg-panel-4: #1e2a38;
-  --bg-elev: #161f2b;
-  --bg-row-hover: #0f151d;
+  /* 背景层级（清爽白蓝主题） */
+  --bg-base: #f4f7fc;
+  --bg-app: #ffffff;
+  --bg-panel: #ffffff;
+  --bg-panel-2: #f8fafd;
+  --bg-panel-3: #edf3fc;
+  --bg-panel-4: #dfe9f7;
+  --bg-elev: #ffffff;
+  --bg-row-hover: #f0f6ff;
 
   /* 边框 */
-  --line: #1e2a38;
-  --line-2: #243040;
-  --line-3: #1b2430;
+  --line: #dbe4f0;
+  --line-2: #c6d4e6;
+  --line-3: #e6edf7;
 
   /* 文本 */
-  --t1: #e6edf3;
-  --t2: #8b98a8;
-  --t3: #6b7c8f;
-  --t4: #5c6b7c;
-  --t5: #3a4a5c;
+  --t1: #162032;
+  --t2: #3b4b63;
+  --t3: #64748b;
+  --t4: #8a99ad;
+  --t5: #b8c4d4;
 
   /* 语义色 */
-  --accent: #4f7dff;
-  --green: #4ade80;
-  --cyan: #22d3ee;
-  --purple: #a78bfa;
-  --red: #f87171;
-  --amber: #fbbf24;
+  --accent: #2563eb;
+  --green: #16a34a;
+  --cyan: #0284c7;
+  --purple: #7c3aed;
+  --red: #dc2626;
+  --amber: #d97706;
 
   /* 语义底色 */
-  --bg-green: #10291f;
-  --bg-green-2: #0f2a22;
-  --bg-red: #2a1518;
-  --bg-amber: #2a1f0f;
-  --bg-blue: #16233a;
-  --bg-purple: #1c1630;
-  --bg-purple-2: #161226;
+  --bg-green: #e8faee;
+  --bg-green-2: #dcfce7;
+  --bg-red: #fef2f2;
+  --bg-amber: #fffbeb;
+  --bg-blue: #eff6ff;
+  --bg-purple: #f5f3ff;
+  --bg-purple-2: #ede9fe;
 
   /* 圆角 */
   --r-2: 2px;
@@ -157,11 +157,11 @@ textarea {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #243040;
+  background: #c8d5e6;
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #2e3d50;
+  background: #9fb4cf;
 }
 
 .icon {

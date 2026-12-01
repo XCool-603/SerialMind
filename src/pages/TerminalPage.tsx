@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore, type Frame, type Source } from "../engine/store";
 import { toHex, asciiView, bytesToString, parseHex, stringToBytes } from "../engine/bytes";
 import { Icon, IC } from "../components/Icon";
-import type { PdlProtocol } from "../engine/pdl";
+import type { PdlMessage, PdlProtocol } from "../engine/pdl";
 import { encodeMessage } from "../engine/codec";
 import { download, stampName } from "../lib/download";
 import { ALGORITHM_GROUPS, ALGORITHM_META } from "../engine/crc";
@@ -21,7 +21,7 @@ const FILTERS: { key: "all" | Source; label: string; icon?: string; color?: stri
   { key: "all", label: "全部" },
   { key: "manual", label: "手动", icon: IC.manual },
   { key: "case", label: "用例", icon: IC.useCase },
-  { key: "reply", label: "应答", icon: IC.reply },
+  { key: "period", label: "定时", icon: IC.refresh },
   { key: "ai", label: "AI", icon: IC.ai, color: "var(--purple)" },
 ];
 
@@ -79,10 +79,8 @@ function FieldPairs({ frame, proto }: { frame: Frame; proto?: PdlProtocol }) {
   );
 }
 
-function getProtocolBytes(p: PdlProtocol): number[] {
+function getMessageBytes(p: PdlProtocol, msg: PdlMessage): number[] {
   try {
-    const msg = p.messages[0];
-    if (!msg) return [];
     const values: Record<string, number | string> = {};
     for (const f of msg.fields) {
       if (f.value !== undefined) values[f.name] = f.value;
@@ -128,7 +126,6 @@ export function TerminalPage() {
     setAutoChecksum,
     checksumAlgorithm,
     setChecksumAlgorithm,
-    totalFrames,
     connection,
     setView,
     quickSends,
@@ -148,22 +145,38 @@ export function TerminalPage() {
   } = useStore();
 
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
-  const [quickPanelOpen, setQuickPanelOpen] = useState(true);
-  const [selectedProtoIds, setSelectedProtoIds] = useState<string[]>([]);
+  // 默认收起快捷抽屉，让收发终端区尽可能宽敞；可随时一键展开
+  const [quickPanelOpen, setQuickPanelOpen] = useState(false);
+  const [quickTab, setQuickTab] = useState<"quick" | "proto">(() => (protocols.length > 0 ? "proto" : "quick"));
+  const [selectedMsgKeys, setSelectedMsgKeys] = useState<string[]>([]);
   const [loopingProto, setLoopingProto] = useState(false);
   const [currentLoopProtoIdx, setCurrentLoopProtoIdx] = useState(0);
 
-  // 初始化勾选项
-  useEffect(() => {
-    if (protocols.length > 0 && selectedProtoIds.length === 0) {
-      setSelectedProtoIds(protocols.map((p) => p.id));
+  // 展平全部协议的所有报文，避免只能发 messages[0]
+  const allProtoMsgs = useMemo(() => {
+    const list: { key: string; proto: PdlProtocol; msg: PdlMessage }[] = [];
+    for (const p of protocols) {
+      for (const m of p.messages) {
+        list.push({ key: `${p.id}::${m.id}`, proto: p, msg: m });
+      }
     }
+    return list;
   }, [protocols]);
 
-  // 协议循环下发定时器
+  useEffect(() => {
+    if (allProtoMsgs.length > 0 && selectedMsgKeys.length === 0) {
+      setSelectedMsgKeys(allProtoMsgs.map((x) => x.key));
+    }
+  }, [allProtoMsgs, selectedMsgKeys.length]);
+
+  useEffect(() => {
+    if (protocols.length === 0 && quickTab === "proto") setQuickTab("quick");
+  }, [protocols.length, quickTab]);
+
+  // 协议报文循环轮询
   useEffect(() => {
     if (!loopingProto) return;
-    const activeList = protocols.filter((p) => selectedProtoIds.includes(p.id));
+    const activeList = allProtoMsgs.filter((x) => selectedMsgKeys.includes(x.key));
     if (activeList.length === 0) {
       setLoopingProto(false);
       return;
@@ -171,16 +184,16 @@ export function TerminalPage() {
     const timer = setInterval(() => {
       setCurrentLoopProtoIdx((prev) => {
         const nextIdx = (prev + 1) % activeList.length;
-        const targetProto = activeList[nextIdx];
-        if (targetProto) {
-          const bytes = getProtocolBytes(targetProto);
-          if (bytes.length) void sendBytes(bytes, "manual");
+        const target = activeList[nextIdx];
+        if (target) {
+          const bytes = getMessageBytes(target.proto, target.msg);
+          if (bytes.length) void sendBytes(bytes, "period");
         }
         return nextIdx;
       });
     }, Math.max(50, loopIntervalMs));
     return () => clearInterval(timer);
-  }, [loopingProto, loopIntervalMs, protocols, selectedProtoIds, sendBytes]);
+  }, [loopingProto, loopIntervalMs, allProtoMsgs, selectedMsgKeys, sendBytes]);
 
   const streamEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -197,12 +210,11 @@ export function TerminalPage() {
     [frames, filter],
   );
 
-  // 自动滚屏
   useEffect(() => {
     if (autoScroll && streamEndRef.current) {
-      streamEndRef.current.scrollIntoView({ behavior: "smooth" });
+      streamEndRef.current.scrollIntoView({ behavior: "auto" });
     }
-  }, [shown.length, autoScroll]);
+  }, [shown.length, autoScroll, termViewMode]);
 
   const isExpanded = (f: Frame) => expanded.has(f.id) || f.id === selectedFrameId;
 
@@ -217,14 +229,19 @@ export function TerminalPage() {
   const hexText = (f: Frame) => (viewMode === "ascii" ? asciiView(f.bytes) : toHex(f.bytes));
 
   const sendLen = useMemo(() => {
+    if (!sendInput) return 0;
     if (sendMode === "text") {
       let t = sendInput;
       if (sendNewline && !t.endsWith("\r\n")) t += "\r\n";
       return stringToBytes(t, true).length;
     }
-    const h = sendInput.replace(/[^0-9a-fA-F]/g, "");
-    return Math.floor(h.length / 2) + (sendNewline ? 2 : 0);
+    return parseHex(sendInput).length;
   }, [sendInput, sendMode, sendNewline]);
+
+  const hexInvalid = useMemo(() => {
+    if (sendMode !== "hex" || !sendInput.trim()) return false;
+    return parseHex(sendInput).length === 0;
+  }, [sendMode, sendInput]);
 
   return (
     <div className="term">
@@ -241,19 +258,22 @@ export function TerminalPage() {
           </button>
         ))}
 
-        {/* 当前解析协议选择器（用户添加的协议） */}
+        {/* 解析协议选择：支持切回「原始透传」 */}
         <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 8px", background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", borderRadius: 6 }}>
-          <Icon cp={IC.protocol} size={12} color="var(--accent)" />
-          <span style={{ fontSize: 11, color: "var(--t2)", fontWeight: 500 }}>解析协议:</span>
+          <Icon cp={IC.protocol} size={12} color={proto ? "var(--accent)" : "var(--t4)"} />
+          <span style={{ fontSize: 11, color: "var(--t2)", fontWeight: 500 }}>解析:</span>
           <select
             className="cell-select"
-            style={{ height: 22, fontSize: 11, background: "transparent", border: "none", color: "#fff", fontWeight: 600, outline: "none", cursor: "pointer" }}
-            value={activeProtocolId}
+            style={{ height: 22, fontSize: 11, background: "transparent", border: "none", color: "var(--t1)", fontWeight: 600, outline: "none", cursor: "pointer" }}
+            value={proto ? activeProtocolId : ""}
             onChange={(e) => setActiveProtocol(e.target.value)}
-            title="选择用于串口终端解析与组包的协议（来自我添加的协议）"
+            title="选择用于自动拆帧和解析的协议，或选「原始透传」直接收发"
           >
+            <option value="" style={{ background: "var(--bg-panel)", color: "var(--t1)" }}>
+              原始透传（不解析）
+            </option>
             {protocols.map((p) => (
-              <option key={p.id} value={p.id} style={{ background: "var(--bg-panel-1)", color: "#fff" }}>
+              <option key={p.id} value={p.id} style={{ background: "var(--bg-panel)", color: "var(--t1)" }}>
                 {p.name}
               </option>
             ))}
@@ -262,16 +282,16 @@ export function TerminalPage() {
 
         <span className="spacer" />
 
-        {/* 视图模式：SSCom 流式控制台 vs 协议表格 */}
+        {/* 视图模式：控制台流式 vs 报文表格 */}
         <div style={{ display: "flex", gap: 2, background: "var(--bg-panel-2)", padding: 2, borderRadius: 6 }}>
           <button
             className={termViewMode === "stream" ? "chip active" : "chip"}
             style={{ height: 22, fontSize: 11 }}
             onClick={() => setTermViewMode("stream")}
-            title="像 SSCom 一样的平滑连续控制台流式视图"
+            title="像 SSCom 一样的连续控制台流式视图"
           >
             <Icon cp={IC.terminal} size={11} color={termViewMode === "stream" ? "var(--accent)" : "var(--t3)"} />
-            控制台视图
+            控制台
           </button>
           <button
             className={termViewMode === "table" ? "chip active" : "chip"}
@@ -280,11 +300,11 @@ export function TerminalPage() {
             title="结构化协议报文表格视图"
           >
             <Icon cp={IC.protocol} size={11} color={termViewMode === "table" ? "var(--accent)" : "var(--t3)"} />
-            报文表格
+            报文表
           </button>
         </div>
 
-        {/* 编码切换 HEX / ASCII */}
+        {/* 接收编码切换 HEX / ASCII */}
         {(["hex", "ascii"] as const).map((m) => (
           <button
             key={m}
@@ -314,14 +334,14 @@ export function TerminalPage() {
         </label>
 
         {/* 暂停 */}
-        <button className="tool-btn" onClick={togglePause} title={paused ? "继续" : "暂停"}>
-          <Icon cp={IC.pause} size={13} color={paused ? "var(--amber)" : "var(--t2)"} />
+        <button className="tool-btn" onClick={togglePause} title={paused ? "继续接收显示" : "暂停接收显示"}>
+          <Icon cp={paused ? IC.play : IC.pause} size={13} color={paused ? "var(--amber)" : "var(--t2)"} />
         </button>
 
         {/* 导出 */}
         <button
           className="tool-btn"
-          title="导出日志到文件"
+          title="导出日志到 .log 文件"
           onClick={() => {
             if (!frames.length) return;
             const lines = frames.map((f) => {
@@ -343,29 +363,41 @@ export function TerminalPage() {
 
       {/* 视图渲染区 */}
       {termViewMode === "stream" ? (
-        /* SSCom 纯文本连续流式控制台 */
         <div className="stream-console">
           {shown.length === 0 && (
             <div style={{ color: "var(--t4)", textAlign: "center", marginTop: 40 }}>
-              {link.connected ? "串口已就绪，等待数据输入或回显..." : "串口未连接，请在顶栏连接串口设备"}
+              {link.connected ? "串口已就绪，等待数据收发..." : "串口未连接 —— 在顶栏选串口（或模拟设备）并点击「打开串口」"}
             </div>
           )}
-          {shown.map((f) => (
-            <div key={f.id} className={`stream-line ${f.dir}`}>
-              {showTimestamp && <span className="stream-time">[{f.time}]</span>}
-              <span className={`stream-badge ${f.dir}`}>{f.dir === "rx" ? "RX" : "TX"}</span>
-              <span className="stream-proto" style={{ fontSize: 10, color: "var(--accent)", padding: "1px 5px", background: "rgba(88,166,255,0.12)", borderRadius: 3, fontWeight: 500, marginRight: 6 }}>
-                {f.protocolName || proto?.name || "协议"}
-              </span>
-              <span className="stream-text">
-                {viewMode === "ascii" ? bytesToString(f.bytes) : toHex(f.bytes)}
-              </span>
-            </div>
-          ))}
+          {shown.map((f) => {
+            const showProtoBadge = f.protocolId && f.protocolId !== "raw" && f.protocolName && f.matched !== false;
+            return (
+              <div
+                key={f.id}
+                className={`stream-line ${f.dir}${f.id === selectedFrameId ? " selected" : ""}`}
+                onClick={() => selectFrame(f.id)}
+              >
+                {showTimestamp && <span className="stream-time">[{f.time}]</span>}
+                <span className={`stream-badge ${f.dir}`}>{f.dir === "rx" ? "RX" : "TX"}</span>
+                {showProtoBadge && (
+                  <span style={{ fontSize: 10, color: "var(--accent)", padding: "0 5px", background: "rgba(88,166,255,0.12)", borderRadius: 3, fontWeight: 500 }}>
+                    {f.protocolName}
+                  </span>
+                )}
+                {!f.crcOk && f.matched !== false && (
+                  <span style={{ fontSize: 9, color: "var(--red)", padding: "0 4px", background: "rgba(239,68,68,0.15)", borderRadius: 3 }}>
+                    校验失败
+                  </span>
+                )}
+                <span className="stream-text">
+                  {viewMode === "ascii" ? bytesToString(f.bytes) : toHex(f.bytes)}
+                </span>
+              </div>
+            );
+          })}
           <div ref={streamEndRef} />
         </div>
       ) : (
-        /* 报文结构化表格视图 */
         <>
           <div className="term-head">
             <span className="c-time">时间</span>
@@ -387,7 +419,7 @@ export function TerminalPage() {
             {shown.map((f) => (
               <div key={f.id}>
                 <div
-                  className={`msg-row${f.id === selectedFrameId ? " selected" : ""}`}
+                  className={`msg-row${f.id === selectedFrameId ? " selected" : ""}${!f.crcOk && f.matched !== false ? " error" : ""}`}
                   onClick={() => {
                     selectFrame(f.id);
                     toggleExpand(f.id);
@@ -398,30 +430,31 @@ export function TerminalPage() {
                     <DirCell dir={f.dir} />
                   </span>
                   <span className="c-no">#{f.no}</span>
-                  <span style={{ width: 110, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--accent)", fontSize: 11, padding: "0 6px", fontWeight: 500 }}>
-                    {f.protocolName || proto?.name || "—"}
+                  <span style={{ width: 110, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: f.protocolId === "raw" ? "var(--t4)" : "var(--accent)", fontSize: 11, padding: "0 6px", fontWeight: 500 }}>
+                    {f.protocolId === "raw" ? "原始" : f.protocolName || proto?.name || "—"}
                   </span>
                   <span className="c-src">{SOURCE_LABEL[f.source]}</span>
                   <span className="c-hex hex-cell">{hexText(f)}</span>
                   <span className="c-len">{f.bytes.length}B</span>
                 </div>
-                {f.fields && isExpanded(f) && (
+                {f.fields && f.fields.length > 0 && isExpanded(f) && (
                   <div className="field-row">
                     <span className="indent" />
                     <span className="branch">
-                      <Icon cp={IC.branch} size={13} color="#2a3a4c" />
+                      <Icon cp={IC.branch} size={13} color="var(--line-2)" />
                     </span>
                     <FieldPairs frame={f} proto={proto} />
                   </div>
                 )}
               </div>
             ))}
+            <div ref={streamEndRef} />
           </div>
         </>
       )}
 
-      {/* 底部统计栏 */}
-      <div className="term-foot" style={{ display: "flex", alignItems: "center" }}>
+      {/* 底部统计栏 + 快捷抽屉开关 */}
+      <div className="term-foot" style={{ display: "flex", alignItems: "center", padding: "0 12px" }}>
         <span>已记录 {shown.length} 帧</span>
         <span style={{ margin: "0 8px", color: "var(--t5)" }}>|</span>
         <button
@@ -434,165 +467,239 @@ export function TerminalPage() {
         </button>
         <span className="spacer" />
         <button
-          className="chip"
+          className={quickPanelOpen ? "chip active" : "chip"}
           style={{ height: 20, fontSize: 10 }}
           onClick={() => setQuickPanelOpen(!quickPanelOpen)}
         >
           <Icon cp={quickPanelOpen ? IC.chevronDown : IC.chevronRight} size={10} color="var(--accent)" />
-          <span>通信协议快捷指令 ({protocols.length})</span>
+          <span>快捷发送与协议报文 ({allProtoMsgs.length} 报文 / {quickSends.length} 指令)</span>
         </button>
       </div>
 
-      {/* 通信协议快捷指令发送面板（当前产品的通讯协议列表） */}
+      {/* 折叠抽屉：快捷指令（AT/HEX） + 协议报文（支持多报文选择） */}
       {quickPanelOpen && (
         <div className="quick-panel">
           <div className="quick-panel-head">
-            <span className="quick-panel-title">
-              <Icon cp={IC.protocol} size={12} color="var(--accent)" />
-              当前产品通讯协议 ({protocols.length})
-            </span>
+            <div style={{ display: "flex", gap: 4 }}>
+              <button
+                className={quickTab === "proto" ? "chip active" : "chip"}
+                style={{ height: 22, fontSize: 10 }}
+                onClick={() => setQuickTab("proto")}
+              >
+                协议报文 ({allProtoMsgs.length})
+              </button>
+              <button
+                className={quickTab === "quick" ? "chip active" : "chip"}
+                style={{ height: 22, fontSize: 10 }}
+                onClick={() => setQuickTab("quick")}
+              >
+                快捷指令 ({quickSends.length})
+              </button>
+            </div>
             <span className="spacer" />
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 10, color: "var(--t2)" }}>
-                <span>轮询周期</span>
+                <span>轮询间隔</span>
                 <input
                   type="number"
-                  style={{ width: 55, height: 20, background: "#090d14", border: "1px solid var(--line-2)", color: "#fff", borderRadius: 3, padding: "0 4px", fontSize: 10 }}
+                  style={{ width: 55, height: 20, background: "var(--bg-app)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 3, padding: "0 4px", fontSize: 10 }}
                   value={loopIntervalMs}
                   onChange={(e) => setLoopIntervalMs(Number(e.target.value))}
                 />
                 <span>ms</span>
               </label>
-              <button
-                className={loopingProto ? "btn sm danger" : "btn sm"}
-                style={{ height: 22, fontSize: 10, background: loopingProto ? "var(--red)" : "var(--accent)", color: "#fff" }}
-                onClick={() => {
-                  if (loopingProto) {
-                    setLoopingProto(false);
-                  } else {
-                    const activeList = protocols.filter((p) => selectedProtoIds.includes(p.id));
-                    if (activeList.length === 0) {
-                      alert("请先勾选需要轮询下发的通信协议");
-                      return;
-                    }
-                    setLoopingProto(true);
-                  }
-                }}
-              >
-                <Icon cp={loopingProto ? IC.close : IC.play} size={10} color="#fff" />
-                <span>{loopingProto ? "停止轮询" : "循环轮询勾选协议"}</span>
-              </button>
-              <button
-                className="btn sm"
-                style={{ height: 22, fontSize: 10, color: "var(--accent)" }}
-                onClick={() => setView("protocol")}
-                title="去协议页新建或编辑协议"
-              >
-                <Icon cp={IC.plus} size={10} color="var(--accent)" />
-                <span>新建协议</span>
-              </button>
+              {quickTab === "proto" ? (
+                <>
+                  <button
+                    className={loopingProto ? "btn sm danger" : "btn sm"}
+                    style={{ height: 22, fontSize: 10, background: loopingProto ? "var(--red)" : "var(--accent)", color: "#fff" }}
+                    onClick={() => {
+                      if (loopingProto) {
+                        setLoopingProto(false);
+                      } else if (allProtoMsgs.some((x) => selectedMsgKeys.includes(x.key))) {
+                        setLoopingProto(true);
+                      }
+                    }}
+                  >
+                    <Icon cp={loopingProto ? IC.close : IC.play} size={10} color="#fff" />
+                    <span>{loopingProto ? "停止轮询" : "轮询勾选报文"}</span>
+                  </button>
+                  <button
+                    className="btn sm"
+                    style={{ height: 22, fontSize: 10, color: "var(--accent)" }}
+                    onClick={() => setView("protocol")}
+                  >
+                    <Icon cp={IC.plus} size={10} color="var(--accent)" />
+                    <span>管理协议</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    className={loopingQuick ? "btn sm danger" : "btn sm"}
+                    style={{ height: 22, fontSize: 10, background: loopingQuick ? "var(--red)" : "var(--accent)", color: "#fff" }}
+                    onClick={toggleLoopQuickSend}
+                  >
+                    <Icon cp={loopingQuick ? IC.close : IC.play} size={10} color="#fff" />
+                    <span>{loopingQuick ? "停止轮询" : "轮询勾选指令"}</span>
+                  </button>
+                  <button
+                    className="btn sm"
+                    style={{ height: 22, fontSize: 10, color: "var(--accent)" }}
+                    onClick={() => addQuickSend({ hex: sendMode === "hex", content: sendInput || (sendMode === "hex" ? "01 03 00 00 00 02" : "AT"), note: "自定义" })}
+                  >
+                    <Icon cp={IC.plus} size={10} color="var(--accent)" />
+                    <span>新增指令</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
-          <div className="quick-panel-body" style={{ maxHeight: 180, overflowY: "auto" }}>
-            {protocols.length === 0 ? (
-              <div style={{ padding: "16px 20px", textAlign: "center", color: "var(--t3)", fontSize: 11 }}>
-                当前产品暂无通信协议，点击右上角「新建协议」快速添加。
-              </div>
-            ) : (
-              protocols.map((p, idx) => {
-                const bytes = getProtocolBytes(p);
-                const hexStr = toHex(bytes);
-                const isSelected = selectedProtoIds.includes(p.id);
-                const isCurrentLooping = loopingProto && currentLoopProtoIdx === idx;
+          <div className="quick-panel-body" style={{ maxHeight: 190, overflowY: "auto" }}>
+            {quickTab === "proto" ? (
+              allProtoMsgs.length === 0 ? (
+                <div style={{ padding: "14px 20px", textAlign: "center", color: "var(--t3)", fontSize: 11 }}>
+                  暂无协议报文，可点击「管理协议」新建，或切换到「快捷指令」直接添加常用指令。
+                </div>
+              ) : (
+                allProtoMsgs.map(({ key, proto: p, msg: m }, idx) => {
+                  const bytes = getMessageBytes(p, m);
+                  const hexStr = toHex(bytes);
+                  const isSelected = selectedMsgKeys.includes(key);
+                  const isCurrentLooping = loopingProto && currentLoopProtoIdx === idx;
 
-                return (
-                  <div
-                    key={p.id}
-                    className={`quick-row${isCurrentLooping ? " active-loop" : ""}`}
-                    style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 10px" }}
+                  return (
+                    <div
+                      key={key}
+                      className={`quick-row${isCurrentLooping ? " active-loop" : ""}`}
+                      style={{ display: "flex", alignItems: "center", gap: 8, padding: "4px 8px" }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={(e) => {
+                          if (e.target.checked) setSelectedMsgKeys([...selectedMsgKeys, key]);
+                          else setSelectedMsgKeys(selectedMsgKeys.filter((k) => k !== key));
+                        }}
+                      />
+                      <span style={{ fontWeight: 600, color: "var(--t1)", width: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11 }} title={`${p.name} · ${m.name}`}>
+                        {p.name} · {m.name}
+                      </span>
+                      <span className="tag-mini" style={{ fontSize: 9, color: "var(--t3)", width: 82 }}>
+                        {m.fields.length} 字段
+                      </span>
+                      <span
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          fontFamily: "var(--font-mono, monospace)",
+                          fontSize: 10,
+                          color: "var(--accent)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          background: "rgba(0,0,0,0.3)",
+                          padding: "2px 6px",
+                          borderRadius: 3,
+                        }}
+                        title={hexStr}
+                      >
+                        {hexStr || "—"}
+                      </span>
+                      <button
+                        className="quick-send-btn"
+                        style={{ height: 22, padding: "0 10px", fontSize: 10, flex: "none" }}
+                        onClick={() => {
+                          if (bytes.length) void sendBytes(bytes, "manual");
+                        }}
+                      >
+                        ▶ 发送
+                      </button>
+                      <button
+                        className="btn sm"
+                        style={{ height: 22, padding: "0 6px", fontSize: 10, flex: "none" }}
+                        onClick={() => {
+                          setSendMode("hex");
+                          setSendInput(hexStr);
+                        }}
+                      >
+                        填入
+                      </button>
+                    </div>
+                  );
+                })
+              )
+            ) : (
+              quickSends.map((q, idx) => (
+                <div
+                  key={q.id}
+                  className={`quick-row${loopingQuick && currentLoopIndex === idx ? " active-loop" : ""}`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={q.enabled}
+                    onChange={(e) => updateQuickSend(q.id, { enabled: e.target.checked })}
+                  />
+                  <button
+                    className={`quick-mode-btn${q.hex ? " hex" : ""}`}
+                    onClick={() => updateQuickSend(q.id, { hex: !q.hex })}
+                    title="切换 HEX / 字符"
                   >
-                    <input
-                      type="checkbox"
-                      checked={isSelected}
-                      onChange={(e) => {
-                        if (e.target.checked) {
-                          setSelectedProtoIds([...selectedProtoIds, p.id]);
-                        } else {
-                          setSelectedProtoIds(selectedProtoIds.filter((id) => id !== p.id));
-                        }
-                      }}
-                      title="勾选后参与循环轮询下发"
-                    />
-                    <span style={{ fontWeight: 600, color: "var(--t1)", width: 140, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11 }}>
-                      {p.name}
-                    </span>
-                    <span className="tag-mini" style={{ fontSize: 9, color: "var(--t3)", width: 90 }}>
-                      {p.messages[0]?.fields.length ?? 0} 字段 · {p.checksum.algorithm}
-                    </span>
-                    <span
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        fontFamily: "var(--font-mono, monospace)",
-                        fontSize: 10,
-                        color: "var(--accent)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                        background: "rgba(0,0,0,0.3)",
-                        padding: "2px 6px",
-                        borderRadius: 3,
-                      }}
-                      title={hexStr}
-                    >
-                      {hexStr || "—"}
-                    </span>
-                    <button
-                      className="quick-send-btn"
-                      style={{ height: 22, padding: "0 10px", fontSize: 10, flex: "none" }}
-                      onClick={() => {
-                        if (bytes.length) void sendBytes(bytes, "manual");
-                      }}
-                      title="立即下发此协议数据帧"
-                    >
-                      ▶ 发送
-                    </button>
-                    <button
-                      className="btn sm"
-                      style={{ height: 22, padding: "0 6px", fontSize: 10, flex: "none" }}
-                      onClick={() => {
-                        setSendMode("hex");
-                        setSendInput(hexStr);
-                      }}
-                      title="将此协议 HEX 填入下方单条发送框以微调"
-                    >
-                      填入
-                    </button>
-                  </div>
-                );
-              })
+                    {q.hex ? "HEX" : "字符"}
+                  </button>
+                  <input
+                    className="quick-input-content"
+                    value={q.content}
+                    onChange={(e) => updateQuickSend(q.id, { content: e.target.value })}
+                    placeholder={q.hex ? "01 03 00 00 00 02" : "AT+CSQ"}
+                  />
+                  <input
+                    className="quick-input-note"
+                    value={q.note}
+                    onChange={(e) => updateQuickSend(q.id, { note: e.target.value })}
+                    placeholder="备注"
+                  />
+                  <button
+                    className="quick-send-btn"
+                    onClick={() => {
+                      const bytes = q.hex
+                        ? parseHex(q.content)
+                        : stringToBytes(sendNewline && !q.content.endsWith("\r\n") ? `${q.content}\r\n` : q.content, true);
+                      if (bytes.length) void sendBytes(bytes, "manual");
+                    }}
+                  >
+                    ▶ 发送
+                  </button>
+                  <button
+                    className="quick-del-btn"
+                    title="删除"
+                    onClick={() => deleteQuickSend(q.id)}
+                  >
+                    <Icon cp={IC.trash} size={11} />
+                  </button>
+                </div>
+              ))
             )}
           </div>
         </div>
       )}
 
-      {/* 单条发送主区域（SSCom 级全能输入栏） */}
+      {/* 底部发送主区域（SSCom 风格） */}
       <div className="sendbar">
         <div className="send-input-row">
-          {/* HEX / 文本 模式切换按钮 */}
           <button
             className={`quick-mode-btn ${sendMode === "hex" ? "hex" : "text"}`}
             style={{ width: 52, height: 26, fontSize: 11, fontWeight: "bold" }}
             onClick={() => setSendMode(sendMode === "hex" ? "text" : "hex")}
-            title="点击切换 发送模式（文本或十六进制）"
+            title="点击切换发送模式（HEX 或 字符）"
           >
             {sendMode === "hex" ? "HEX" : "字符"}
           </button>
 
-          {/* 发送输入框 */}
           <input
             className="send-input"
+            style={hexInvalid ? { borderColor: "var(--red)" } : undefined}
             value={sendInput}
             onChange={(e) => setSendInput(e.target.value)}
             onKeyDown={(e) => {
@@ -600,26 +707,26 @@ export function TerminalPage() {
             }}
             placeholder={
               sendMode === "text"
-                ? "输入普通文本或 AT 指令（如 AT+CSQ、支持 \\r\\n），回车直接发送"
+                ? "输入普通文本或 AT 指令（支持 \\r\\n），回车发送"
                 : "输入十六进制字节（如 01 03 00 00 00 02），回车发送"
             }
           />
 
           <span className="send-meta">
-            <span>{sendLen} 字节</span>
+            <span>{sendLen} B</span>
             <span>·</span>
 
-            {/* 加回车换行勾选框 */}
-            <label style={{ display: "flex", alignItems: "center", gap: 3, fontSize: 11, cursor: "pointer", color: sendNewline ? "var(--accent)" : "var(--t3)" }}>
-              <input
-                type="checkbox"
-                checked={sendNewline}
-                onChange={(e) => setSendNewline(e.target.checked)}
-              />
-              加\r\n
-            </label>
+            {sendMode === "text" && (
+              <label style={{ display: "flex", alignItems: "center", gap: 3, fontSize: 11, cursor: "pointer", color: sendNewline ? "var(--accent)" : "var(--t3)" }}>
+                <input
+                  type="checkbox"
+                  checked={sendNewline}
+                  onChange={(e) => setSendNewline(e.target.checked)}
+                />
+                加\r\n
+              </label>
+            )}
 
-            {/* 发送后清空输入框 */}
             <label style={{ display: "flex", alignItems: "center", gap: 3, fontSize: 11, cursor: "pointer", color: clearOnSend ? "var(--accent)" : "var(--t3)" }}>
               <input
                 type="checkbox"
@@ -629,7 +736,6 @@ export function TerminalPage() {
               清空
             </label>
 
-            {/* 定时周期发送 */}
             <button
               className={periodSend ? "chip active" : "chip"}
               style={{ height: 22, color: periodSend ? "#fff" : undefined, background: periodSend ? "var(--green)" : undefined }}
@@ -641,41 +747,44 @@ export function TerminalPage() {
             </button>
             <input
               type="number"
-              style={{ width: 50, height: 20, background: "#090d14", border: "1px solid var(--line-2)", color: "#fff", borderRadius: 3, padding: "0 4px", fontSize: 10 }}
+              style={{ width: 50, height: 20, background: "var(--bg-app)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 3, padding: "0 4px", fontSize: 10 }}
               value={periodMs}
               onChange={(e) => setPeriodMs(Number(e.target.value))}
               title="定时周期 (ms)"
             />
             <span style={{ fontSize: 10 }}>ms</span>
 
-            {/* 自动校验和 */}
-            <button
-              className={autoChecksum ? "chip active" : "chip"}
-              style={{ height: 22 }}
-              title="发送时自动在末尾追加校验和"
-              onClick={() => setAutoChecksum(!autoChecksum)}
-            >
-              <Icon cp={IC.check} size={10} color={autoChecksum ? "var(--green)" : "var(--t4)"} />
-              自动校验
-            </button>
-            {autoChecksum && (
-              <select
-                className="cell-select"
-                style={{ height: 22, fontSize: 9, width: 140, border: "1px solid var(--line-2)", borderRadius: 4, background: "var(--bg-panel-2)" }}
-                value={checksumAlgorithm}
-                onChange={(e) => setChecksumAlgorithm(e.target.value)}
-                title="校验算法"
-              >
-                {ALGORITHM_GROUPS.map((g) => (
-                  <optgroup key={g.group} label={g.group}>
-                    {g.items.map((a) => (
-                      <option key={a} value={a} title={ALGORITHM_META[a].formula}>
-                        {ALGORITHM_META[a].label}
-                      </option>
+            {sendMode === "hex" && (
+              <>
+                <button
+                  className={autoChecksum ? "chip active" : "chip"}
+                  style={{ height: 22 }}
+                  title="发送时自动在末尾追加校验和"
+                  onClick={() => setAutoChecksum(!autoChecksum)}
+                >
+                  <Icon cp={IC.check} size={10} color={autoChecksum ? "var(--green)" : "var(--t4)"} />
+                  自动校验
+                </button>
+                {autoChecksum && (
+                  <select
+                    className="cell-select"
+                    style={{ height: 22, fontSize: 9, width: 135, border: "1px solid var(--line-2)", borderRadius: 4, background: "var(--bg-panel-2)" }}
+                    value={checksumAlgorithm}
+                    onChange={(e) => setChecksumAlgorithm(e.target.value)}
+                    title="校验算法"
+                  >
+                    {ALGORITHM_GROUPS.map((g) => (
+                      <optgroup key={g.group} label={g.group}>
+                        {g.items.map((a) => (
+                          <option key={a} value={a} title={ALGORITHM_META[a].formula}>
+                            {ALGORITHM_META[a].label}
+                          </option>
+                        ))}
+                      </optgroup>
                     ))}
-                  </optgroup>
-                ))}
-              </select>
+                  </select>
+                )}
+              </>
             )}
           </span>
 

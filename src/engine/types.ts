@@ -159,6 +159,7 @@ export interface FieldStepRule {
 
 export interface CaseItem {
   id: string;
+  productId?: string;
   subProductId: string;
   name: string;
   order?: number;

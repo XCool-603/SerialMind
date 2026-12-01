@@ -134,32 +134,32 @@
 .pdl-tr {
   display: flex;
   align-items: center;
-  height: 30px;
+  height: 32px;
   padding: 0 8px;
   gap: 6px;
-  border-bottom: 1px solid rgba(30, 42, 56, 0.45);
+  border-bottom: 1px solid var(--line-3);
   cursor: pointer;
 }
 .pdl-tr:hover {
-  background: var(--bg-panel-3);
+  background: var(--bg-row-hover);
 }
 .pdl-tr.head {
   height: 26px;
-  background: var(--bg-app);
+  background: var(--bg-panel-2);
   cursor: default;
   position: sticky;
   top: 0;
   z-index: 2;
 }
 .pdl-tr.head:hover {
-  background: var(--bg-app);
+  background: var(--bg-panel-2);
 }
 .pdl-tr.head > span {
   font-size: 10px;
   color: var(--t3);
 }
 .pdl-tr.selected {
-  background: #16233a;
+  background: var(--bg-blue);
 }
 .pdl-tr.selected .pdl-name {
   color: var(--accent);
@@ -229,11 +229,11 @@
   align-items: center;
   border-radius: 4px;
   font-size: 9px;
-  background: #1a2b3f;
-  color: #7fa6d8;
+  background: var(--bg-blue);
+  color: var(--accent);
 }
 .type-pill.enum {
-  background: #2a1f3d;
+  background: var(--bg-purple);
   color: var(--purple);
 }
 .type-pill.crc {
@@ -241,12 +241,12 @@
   color: var(--green);
 }
 .type-pill.bool {
-  background: #2a2415;
+  background: var(--bg-amber);
   color: var(--amber);
 }
 .type-pill.int {
-  background: #2a2033;
-  color: #c4a0e8;
+  background: var(--bg-purple);
+  color: var(--purple);
 }
 .type-pill.reserved {
   background: var(--bg-panel-3);
@@ -437,7 +437,7 @@
 }
 .order-btn.active {
   border-color: var(--accent);
-  background: #16233a;
+  background: var(--bg-blue);
   color: var(--t1);
 }
 .order-btn .sub {
@@ -479,7 +479,7 @@
   padding: 6px 8px;
   border-radius: 5px;
   background: var(--bg-green-2);
-  border: 1px solid #1d5c43;
+  border: 1px solid rgba(22, 163, 74, 0.35);
   font-size: 10px;
   color: var(--green);
 }
@@ -490,7 +490,7 @@
   padding: 6px 8px;
   border-radius: 5px;
   background: var(--bg-red);
-  border: 1px solid #6b2b30;
+  border: 1px solid rgba(220, 38, 38, 0.35);
   font-size: 10px;
   color: var(--red);
 }
@@ -825,28 +825,183 @@
   text-overflow: ellipsis;
 }
 
-/* ===== 字段表：简化列宽 ===== */
+/* ===== 字段表：内联列宽 ===== */
 .pdl-tr .c-off {
-  width: 40px;
+  width: 34px;
 }
 .pdl-tr .c-fname {
-  width: 190px;
+  width: 132px;
   display: flex;
   align-items: center;
   gap: 4px;
 }
+.pdl-tr .c-ftype {
+  width: 80px;
+  flex: none;
+}
 .pdl-tr .c-fsize {
-  width: 74px;
+  width: 48px;
+}
+.pdl-tr .c-forder {
+  width: 96px;
+  flex: none;
 }
 .pdl-tr .c-fvalue {
-  width: 180px;
+  width: 170px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 .pdl-tr .c-fdesc {
   flex: 1;
-  min-width: 120px;
+  min-width: 84px;
+}
+.pdl-tr .c-fmore {
+  width: 108px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
 }
 .pdl-tr .c-fname .type-pill {
   flex: none;
+}
+
+/* 枚举多选悬浮面板与位权标签 */
+.enum-multi-wrap {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.enum-multi-trigger {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  background: var(--bg-app);
+  border: 1px solid var(--line-2);
+  border-radius: 4px;
+  color: var(--t1);
+  font-size: 10px;
+  cursor: pointer;
+  text-align: left;
+}
+.enum-multi-trigger:hover {
+  border-color: var(--accent);
+  background: var(--bg-blue);
+}
+.enum-multi-trigger .txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.enum-multi-pop {
+  position: absolute;
+  top: 26px;
+  left: 0;
+  z-index: 40;
+  min-width: 220px;
+  max-width: 290px;
+  background: var(--bg-panel);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.enum-multi-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--t3);
+  border-bottom: 1px solid var(--line-3);
+  padding-bottom: 4px;
+}
+.enum-multi-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.enum-multi-opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--t1);
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.enum-multi-opt:hover {
+  background: var(--bg-panel-2);
+}
+.enum-multi-opt.checked {
+  background: var(--bg-blue);
+  border-color: #bfdbfe;
+  color: var(--accent-hover);
+  font-weight: 500;
+}
+.enum-chip-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+.enum-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-app);
+  color: var(--t2);
+  font-size: 10px;
+  cursor: pointer;
+  user-select: none;
+}
+.enum-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.enum-chip.checked {
+  background: var(--bg-blue);
+  border-color: var(--accent);
+  color: var(--accent-hover);
+  font-weight: 600;
+}
+.enum-cfg-btn {
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid #bfdbfe;
+  background: var(--bg-blue);
+  color: var(--accent-hover);
+  font-size: 9px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.enum-cfg-btn:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
 }
 
 .pdl-empty {

@@ -63,8 +63,8 @@
   border-color: var(--line-2);
 }
 .case-card.active {
-  background: #16233a;
-  border-color: #2b4a7a;
+  background: var(--bg-blue);
+  border-color: var(--accent);
 }
 .case-card-top {
   display: flex;
@@ -173,7 +173,7 @@
   background: var(--bg-panel-3);
 }
 .step-row.current {
-  background: #16233a;
+  background: var(--bg-blue);
 }
 .step-num {
   width: 16px;
@@ -207,15 +207,15 @@
   justify-content: center;
 }
 .kind-set {
-  background: #1a2b3f;
-  color: #7fa6d8;
+  background: var(--bg-blue);
+  color: var(--accent);
 }
 .kind-expect {
-  background: #2a1f3d;
+  background: var(--bg-purple);
   color: var(--purple);
 }
 .kind-assertNo {
-  background: #2a1518;
+  background: var(--bg-red);
   color: var(--red);
 }
 .kind-delay {
@@ -223,7 +223,7 @@
   color: var(--t2);
 }
 .kind-send {
-  background: #10291f;
+  background: var(--bg-green);
   color: var(--green);
 }
 .step-body {
@@ -253,7 +253,7 @@
   align-items: center;
   border-radius: 4px;
   font-size: 9px;
-  background: #2a2415;
+  background: var(--bg-amber);
   color: var(--amber);
   flex: none;
 }
@@ -288,7 +288,7 @@
   flex: 1;
   overflow: auto;
   padding: 10px 12px;
-  background: #0b1017;
+  background: var(--bg-panel-2);
   font-size: 11px;
   line-height: 1.65;
   color: var(--t2);
@@ -296,7 +296,7 @@
   min-height: 0;
 }
 .yaml-body .k {
-  color: #7fa6d8;
+  color: var(--accent);
 }
 .yaml-body .s {
   color: var(--green);
@@ -499,15 +499,15 @@
   color: #c084fc;
 }
 .kind-extract {
-  background: #2e2610;
-  color: #fbbf24;
+  background: var(--bg-amber);
+  color: var(--amber);
 }
 
 /* Apifox 风格执行卡片 */
 .apifox-step-card {
   border: 1px solid var(--line-2);
   border-radius: 6px;
-  background: #0f141c;
+  background: var(--bg-panel);
   padding: 8px 10px;
   margin-bottom: 6px;
   font-size: 11px;
@@ -527,11 +527,11 @@
 .apifox-step-detail {
   margin-top: 6px;
   padding: 6px 8px;
-  background: #070a0f;
+  background: var(--bg-panel-2);
   border-radius: 4px;
   font-family: var(--font-mono, monospace);
   font-size: 10px;
-  color: #8b949e;
+  color: var(--t2);
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -577,8 +577,8 @@
 .proto-field-table th {
   text-align: left;
   padding: 6px 8px;
-  background: rgba(0, 0, 0, 0.2);
-  color: var(--t3);
+  background: var(--bg-panel-3);
+  color: var(--t2);
   font-weight: 500;
   border-bottom: 1px solid var(--line-2);
 }
@@ -589,17 +589,17 @@
 }
 .proto-input {
   height: 22px;
-  background: #090d14;
+  background: var(--bg-app);
   border: 1px solid var(--line-2);
   border-radius: 4px;
   padding: 0 6px;
-  color: #fff;
+  color: var(--t1);
   font-family: var(--font-mono, monospace);
   font-size: 11px;
 }
 .hex-preview-box {
   padding: 8px 10px;
-  background: #090d14;
+  background: var(--bg-panel);
   border-radius: 6px;
   border: 1px dashed var(--line-2);
   display: flex;
@@ -607,7 +607,7 @@
   gap: 4px;
   font-family: var(--font-mono, monospace);
   font-size: 10px;
-  color: #8b949e;
+  color: var(--t2);
 }
 .hex-preview-line {
   display: flex;
@@ -615,7 +615,7 @@
   gap: 8px;
 }
 .hex-code {
-  color: #58a6ff;
+  color: var(--accent);
   font-weight: 600;
 }
 
@@ -647,13 +647,13 @@
   overflow-x: auto;
   border: 1px solid var(--line-3);
   border-radius: 6px;
-  background: var(--bg-main, #090d14);
+  background: var(--bg-panel);
 }
 .proto-field-table th {
   position: sticky;
   top: 0;
   z-index: 2;
-  background: var(--bg-panel-3, #162030) !important;
+  background: var(--bg-panel-3) !important;
 }
 
 .action-task-card.collapsed .action-task-body {
@@ -663,12 +663,12 @@
 .action-task-card {
   border: 1px solid var(--line-2);
   border-radius: 8px;
-  background: var(--bg-panel-2);
+  background: var(--bg-panel);
   margin-bottom: 12px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  box-shadow: 0 2px 6px rgba(0,0,0,0.2);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
 }
 .action-task-card.disabled {
   opacity: 0.6;
@@ -715,7 +715,7 @@
   padding: 10px;
   border: 1px dashed var(--line-2);
   border-radius: 8px;
-  background: rgba(255,255,255,0.02);
+  background: var(--bg-panel);
   color: var(--t2);
   font-size: 12px;
   font-weight: 500;
@@ -728,9 +728,9 @@
   margin-bottom: 14px;
 }
 .action-add-btn:hover {
-  background: rgba(88, 166, 255, 0.08);
+  background: var(--bg-blue);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--accent);
 }
 
 
@@ -759,11 +759,11 @@
   background: transparent;
 }
 .case-main-body::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+  background: #c8d5e6;
   border-radius: 4px;
 }
 .case-main-body::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.22);
+  background: #9fb4cf;
 }
 
 /* 关键：滚动区里的任务卡片不能被 flex 压缩，否则内容会被 overflow:hidden 裁掉 */

@@ -71,8 +71,10 @@ export function loadWorkspace(): Workspace {
 
   const cases = rows<Record<string, unknown>>(`SELECT * FROM case_item WHERE deleted_at IS NULL ORDER BY COALESCE(sort_order, 0), created_at`).map((r) => {
     const steps = safeJson<CaseStep[]>(r.steps_json, []);
+    const cfg = safeJson<Partial<CaseItem>>(r.config_json, {});
     return {
       id: String(r.id),
+      productId: r.product_id ? String(r.product_id) : undefined,
       subProductId: String(r.subproduct_id ?? ""),
       name: String(r.name ?? ""),
       roleId: String(r.role_id ?? ""),
@@ -86,6 +88,14 @@ export function loadWorkspace(): Workspace {
       actions: safeJson<CaseItem["actions"]>(r.actions_json, []) as CaseItem["actions"],
       steps,
       yaml: String(r.yaml ?? ""),
+      repeat: cfg.repeat,
+      intervalMs: cfg.intervalMs,
+      retries: cfg.retries,
+      maxDurationMs: cfg.maxDurationMs,
+      stopOnFail: cfg.stopOnFail,
+      vars: cfg.vars,
+      targetMessageId: cfg.targetMessageId,
+      fieldRules: cfg.fieldRules,
     };
   });
 
@@ -169,12 +179,23 @@ export function saveWorkspace(w: Workspace): void {
 
     for (const c of w.cases) {
       const sub = w.subProducts.find((s) => s.id === c.subProductId);
+      const pid = c.productId || sub?.productId || w.products[0]?.id || "";
+      const cfg = {
+        repeat: c.repeat,
+        intervalMs: c.intervalMs,
+        retries: c.retries,
+        maxDurationMs: c.maxDurationMs,
+        stopOnFail: c.stopOnFail,
+        vars: c.vars,
+        targetMessageId: c.targetMessageId,
+        fieldRules: c.fieldRules,
+      };
       run(
-        `INSERT INTO case_item (id, product_id, subproduct_id, role_id, tenant_id, name, tags, steps_json, yaml, data_source, actions_json, created_at, updated_at, rev)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1)`,
+        `INSERT INTO case_item (id, product_id, subproduct_id, role_id, tenant_id, name, tags, steps_json, yaml, data_source, actions_json, config_json, created_at, updated_at, rev, sort_order)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)`,
         [
           c.id,
-          sub?.productId ?? "",
+          pid,
           c.subProductId,
           c.roleId,
           TENANT,
@@ -184,8 +205,10 @@ export function saveWorkspace(w: Workspace): void {
           c.yaml,
           c.dataDriven ?? null,
           JSON.stringify(c.actions ?? []),
+          JSON.stringify(cfg),
           now,
           now,
+          w.cases.indexOf(c),
         ],
       );
     }
@@ -243,13 +266,14 @@ export function loadRuns(limit = 200): RunResult[] {
     status: (r.status === "pass" ? "pass" : "fail") as RunResult["status"],
     items: safeJson<RunResult["items"]>(r.items_json, []),
     reason: r.reason ? String(r.reason) : undefined,
+    stats: r.stats_json ? safeJson<RunResult["stats"]>(r.stats_json, undefined) : undefined,
   }));
 }
 
 export function appendRun(r: RunResult): void {
   run(
-    `INSERT OR REPLACE INTO run_result (id, case_id, case_name, suite, status, duration_ms, started_at, reason, items_json, created_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT OR REPLACE INTO run_result (id, case_id, case_name, suite, status, duration_ms, started_at, reason, items_json, stats_json, created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
     [
       r.id,
       r.caseId,
@@ -260,6 +284,7 @@ export function appendRun(r: RunResult): void {
       r.startedAt,
       r.reason ?? null,
       JSON.stringify(r.items),
+      r.stats ? JSON.stringify(r.stats) : null,
       new Date().toISOString(),
     ],
   );
