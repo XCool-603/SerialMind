@@ -61,6 +61,18 @@ export function AiDraftPanel() {
   } = useStore();
 
   const [mode, setMode] = useState<AiMode>("case");
+
+  // Esc 关闭面板（和点遮罩一致），避免看起来「关不掉」
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        useStore.getState().toggleAi();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const [doc, setDoc] = useState(DEMO_DOC);
   const [casePrompt, setCasePrompt] = useState(DEMO_CASE_PROMPT);
   const [productPrompt, setProductPrompt] = useState(DEMO_PRODUCT_PROMPT);
