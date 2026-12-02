@@ -3,7 +3,7 @@ import { useStore, type Frame, type Source } from "../engine/store";
 import { toHex, asciiView, bytesToString, parseHex, stringToBytes } from "../engine/bytes";
 import { Icon, IC } from "../components/Icon";
 import { PROTOCOL_TEMPLATES, type PdlField, type PdlMessage, type PdlProtocol } from "../engine/pdl";
-import { detectChecksum, encodeMessage } from "../engine/codec";
+import { autoSplitHexFields, detectChecksum, encodeMessage } from "../engine/codec";
 import { download, stampName } from "../lib/download";
 import { ALGORITHM_GROUPS, ALGORITHM_META, type ChecksumAlgorithm } from "../engine/crc";
 
@@ -315,21 +315,23 @@ export function TerminalPage() {
   };
 
   const openQuickProto = (seedHex?: string) => {
-    const selFrame = frames.find((f) => f.id === selectedFrameId) ?? frames[frames.length - 1];
+    const pickedFrame = selectedFrameId ? frames.find((f) => f.id === selectedFrameId) : undefined;
+    const latestFrame = frames[frames.length - 1];
+    const sendHex = sendMode === "hex" && parseHex(sendInput).length > 0 ? toHex(parseHex(sendInput)) : "";
     const autoHex =
       seedHex !== undefined
         ? seedHex
-        : selFrame
-          ? toHex(selFrame.bytes)
-          : sendMode === "hex" && parseHex(sendInput).length > 0
-            ? toHex(parseHex(sendInput))
-            : "";
+        : pickedFrame
+          ? toHex(pickedFrame.bytes)
+          : sendHex || (latestFrame ? toHex(latestFrame.bytes) : "");
+    const autoBytes = parseHex(autoHex);
+    const autoSplit = autoBytes.length ? autoSplitHexFields(autoBytes) : null;
     setQpName(`协议${protocols.length + 1}`);
     setQpHex(autoHex);
     setQpMode(autoHex ? "fromHex" : "template");
     setQpTpl("plc");
     setQpSplit("");
-    setQpPrefix(autoHex ? toHex(parseHex(autoHex).slice(0, 2)) : "");
+    setQpPrefix(autoSplit?.prefix ?? "");
     setQuickProtoOpen(true);
   };
 
@@ -370,45 +372,56 @@ export function TerminalPage() {
       })
       .filter((p) => Number.isFinite(p.size) && p.size > 0);
 
-    const whole = parts.length === 0;
-    const useParts = whole ? [{ size: bytes.length, name: "frame" }] : parts;
-    let off = 0;
-    const out: PdlField[] = [];
-    for (let i = 0; i < useParts.length; i++) {
-      const size = Math.min(useParts[i].size, bytes.length - off);
-      if (size <= 0) break;
-      const seg = bytes.slice(off, off + size);
-      const isHeader = i === 0 && off === 0 && !whole;
-      const given = useParts[i].name;
-      out.push({
-        id: `f${Date.now()}_${i}`,
-        name: given || (isHeader ? "header" : `field${i + 1}`),
-        type: isHeader || size > 4 ? "bytes" : "uint",
-        size,
-        offset: off,
-        byteOrder: size > 1 ? "ABCD" : undefined,
-        value: size <= 4 ? seg.reduce((acc, b) => (acc << 8) | b, 0) : 0,
-        valueFormat: "hex",
-        hex: whole || isHeader ? toHex(seg) : undefined,
-        desc: whole ? "整帧报文" : isHeader ? "帧头" : `字段 ${i + 1}`,
-      });
-      off += size;
+    let out: PdlField[] = [];
+    let autoRes: ReturnType<typeof autoSplitHexFields> | null = null;
+    if (parts.length === 0) {
+      // 留空时自动智能拆分为帧头/长度/命令/数据/校验字段，不再生成整帧块
+      autoRes = autoSplitHexFields(bytes);
+      out = autoRes.fields;
+    } else {
+      let off = 0;
+      for (let i = 0; i < parts.length; i++) {
+        const size = Math.min(parts[i].size, bytes.length - off);
+        if (size <= 0) break;
+        const seg = bytes.slice(off, off + size);
+        const isHeader = i === 0 && off === 0;
+        const given = parts[i].name;
+        out.push({
+          id: `f${Date.now()}_${i}`,
+          name: given || (isHeader ? "header" : `field${i + 1}`),
+          type: isHeader || size > 4 ? "bytes" : "uint",
+          size,
+          offset: off,
+          byteOrder: size > 1 ? "ABCD" : undefined,
+          value: size <= 4 ? seg.reduce((acc, b) => (acc << 8) | b, 0) : 0,
+          valueFormat: "hex",
+          hex: isHeader ? toHex(seg) : undefined,
+          desc: isHeader ? "帧头" : `字段 ${i + 1}`,
+        });
+        off += size;
+      }
     }
     const id = createProtocol(name, "blank");
     const created = useStore.getState().protocols.find((p) => p.id === id);
     const msg: PdlMessage = { id: "frame", name: "默认报文", fields: out };
-    const matchedCrc =
-      created && bytes.length >= 3 ? detectChecksum({ ...created, messages: [msg] }, bytes).find((c) => c.ok) : undefined;
+    const matchedCrc = autoRes?.checksumAlgorithm
+      ? { alg: autoRes.checksumAlgorithm, from: autoRes.checksumFrom ?? 0 }
+      : created && bytes.length >= 3
+        ? (() => {
+            const hit = detectChecksum({ ...created, messages: [msg] }, bytes).find((c) => c.ok);
+            return hit ? { alg: hit.alg as ChecksumAlgorithm, from: 0 } : undefined;
+          })()
+        : undefined;
     updateProtocol(id, {
       messages: [msg],
       sampleFrame: toHex(bytes),
       framing: {
-        mode: "fixed",
+        mode: autoRes?.framingMode ?? "fixed",
         gapMs: 20,
-        prefix: qpPrefix.trim() || undefined,
+        prefix: qpPrefix.trim() || autoRes?.prefix || undefined,
       },
       ...(matchedCrc && created
-        ? { checksum: { ...created.checksum, algorithm: matchedCrc.alg as ChecksumAlgorithm } }
+        ? { checksum: { ...created.checksum, algorithm: matchedCrc.alg, from: matchedCrc.from } }
         : {}),
     });
     setActiveProtocol(id);
@@ -1194,7 +1207,7 @@ export function TerminalPage() {
                       <input
                         value={qpSplit}
                         onChange={(e) => setQpSplit(e.target.value)}
-                        placeholder="留空=整帧；或填如 2:header,1:len,1:cmd,2:data,1:sum"
+                        placeholder="留空=自动智能拆分（帧头/长度/命令/数据/校验）；也可填如 2:header,1:cmd,2:data"
                       />
                     </span>
                   </div>
@@ -1204,25 +1217,71 @@ export function TerminalPage() {
                       <input value={qpPrefix} onChange={(e) => setQpPrefix(e.target.value)} placeholder="可选，如 AA 55" />
                     </span>
                   </div>
-                  <div style={{ fontSize: 10, color: "var(--t3)", background: "var(--bg-panel-2)", padding: "6px 8px", borderRadius: 6, border: "1px solid var(--line-3)" }}>
-                    当前报文：{parseHex(qpHex).length} 字节
+                  <div style={{ fontSize: 10, color: "var(--t3)", background: "var(--bg-panel-2)", padding: "8px 10px", borderRadius: 6, border: "1px solid var(--line-3)", display: "flex", flexDirection: "column", gap: 6 }}>
                     {(() => {
                       const bs = parseHex(qpHex);
-                      if (!bs.length) return "（请粘贴有效 HEX 字节，或切到标准模板）";
-                      const sizes = qpSplit
+                      if (!bs.length) return <span>当前报文：0 字节（请输入 HEX 字节，或切换到标准模板）</span>;
+                      const customParts = qpSplit
                         .split(/[,，]+/)
-                        .map((x) => Number(x.split(":")[0]))
-                        .filter((n) => Number.isFinite(n) && n > 0);
-                      const use = sizes.length ? sizes : [bs.length];
-                      let off = 0;
-                      const segs: string[] = [];
-                      for (const sz of use) {
-                        const chunk = bs.slice(off, off + sz);
-                        if (!chunk.length) break;
-                        segs.push(`${off}~${off + chunk.length - 1}: ${toHex(chunk)}`);
-                        off += chunk.length;
+                        .map((x) => x.trim())
+                        .filter(Boolean)
+                        .map((x) => {
+                          const [szStr, ...nm] = x.split(":");
+                          return { size: Number(szStr), name: nm.join(":").trim() };
+                        })
+                        .filter((p) => Number.isFinite(p.size) && p.size > 0);
+                      if (customParts.length > 0) {
+                        let off = 0;
+                        const segs: { label: string; hex: string }[] = [];
+                        for (let idx = 0; idx < customParts.length; idx++) {
+                          const chunk = bs.slice(off, off + customParts[idx].size);
+                          if (!chunk.length) break;
+                          segs.push({
+                            label: `${customParts[idx].name || `field${idx + 1}`} (${chunk.length}B)`,
+                            hex: toHex(chunk),
+                          });
+                          off += chunk.length;
+                        }
+                        return (
+                          <>
+                            <div>当前报文 {bs.length} 字节 · 手动切分 {segs.length} 个字段：</div>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                              {segs.map((sg, i) => (
+                                <span key={i} className="tag-mini" style={{ background: "var(--bg-blue)", borderColor: "#bfdbfe", color: "var(--accent-hover)" }}>
+                                  {sg.label}: <b className="num">{sg.hex}</b>
+                                </span>
+                              ))}
+                            </div>
+                          </>
+                        );
                       }
-                      return segs.length ? ` · 切分：${segs.join(" | ")}` : "";
+                      const autoRes = autoSplitHexFields(bs);
+                      return (
+                        <>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <span>
+                              当前报文 {bs.length} 字节 · 已自动拆分为 <b style={{ color: "var(--accent)" }}>{autoRes.fields.length}</b> 个字段
+                              {autoRes.checksumAlgorithm ? `（识别校验：${autoRes.checksumAlgorithm}）` : ""}：
+                            </span>
+                            <span className="spacer" />
+                            <button
+                              type="button"
+                              className="link-btn"
+                              onClick={() => setQpSplit(autoRes.fields.map((f) => `${f.size}:${f.name}`).join(","))}
+                              title="把当前自动拆分规则填入上方输入框以便微调"
+                            >
+                              填入上方微调
+                            </button>
+                          </div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                            {autoRes.fields.map((f) => (
+                              <span key={f.id} className="tag-mini" style={{ background: "var(--bg-blue)", borderColor: "#bfdbfe", color: "var(--accent-hover)" }}>
+                                {f.name} ({f.size}B): <b className="num">{toHex(bs.slice(f.offset, f.offset + f.size))}</b>
+                              </span>
+                            ))}
+                          </div>
+                        </>
+                      );
                     })()}
                   </div>
                 </>

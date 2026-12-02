@@ -1,5 +1,5 @@
-import { applyOrder, bigEndianBytes, bitsOf, readBigEndian, undoOrder } from "./bytes";
-import { CHECKSUM_ALGORITHMS, computeChecksum, checksumSize as checksumSizeOf } from "./crc";
+import { applyOrder, bigEndianBytes, bitsOf, readBigEndian, toHex, undoOrder, type ByteOrder } from "./bytes";
+import { CHECKSUM_ALGORITHMS, computeChecksum, checksumSize as checksumSizeOf, type ChecksumAlgorithm } from "./crc";
 import { evalExpr } from "./expr";
 import { messageLength, type PdlField, type PdlMessage, type PdlProtocol } from "./pdl";
 
@@ -524,4 +524,206 @@ export function detectChecksum(proto: PdlProtocol, sample: number[]): { alg: str
   const body = sample.slice(proto.checksum.from, crcResolved.offset);
   const algs = CHECKSUM_ALGORITHMS.filter((a) => checksumSizeOf(a) === crcResolved.size);
   return algs.map((alg) => ({ alg, ok: computeChecksum(alg, body) === actual }));
+}
+
+export interface AutoSplitResult {
+  fields: PdlField[];
+  checksumAlgorithm?: ChecksumAlgorithm;
+  checksumFrom?: number;
+  framingMode: PdlProtocol["framing"]["mode"];
+  prefix?: string;
+}
+
+/**
+ * 智能自动拆字段：根据抓到的真实 HEX 报文自动识别：
+ * 1) 帧尾校验（CRC16/MODBUS、ADD8、XOR8 等 22 种算法及起始偏移）
+ * 2) 帧头（1~2B 固定 bytes）、整帧长度(len)、长度反码(0xFF-len)
+ * 3) 命令字(cmd) 与 1B/2B 数据字段（绝不粗暴塞成一个整帧）
+ */
+export function autoSplitHexFields(bytes: number[]): AutoSplitResult {
+  if (!bytes.length) return { fields: [], framingMode: "fixed" };
+  const stamp = Date.now();
+  const makeId = (idx: number) => `f${stamp}_${idx}`;
+
+  if (bytes.length === 1) {
+    return {
+      fields: [
+        {
+          id: makeId(0),
+          name: "data1",
+          type: "uint",
+          size: 1,
+          offset: 0,
+          value: bytes[0],
+          valueFormat: "hex",
+          desc: "数据",
+        },
+      ],
+      framingMode: "fixed",
+    };
+  }
+
+  // 1. 探测帧尾校验算法（优先 2 字节 CRC16，再探测 1 字节校验）
+  let crcMatch: { alg: ChecksumAlgorithm; size: number; from: number; byteOrder: ByteOrder } | undefined;
+  if (bytes.length >= 4) {
+    const algs2: ChecksumAlgorithm[] = [
+      "CRC16/MODBUS",
+      "CRC16/CCITT",
+      "CRC16/XMODEM",
+      "CRC16/ARC",
+      "CRC16/X25",
+      "CRC16/DNP",
+      "CRC16/USB",
+      "FLETCHER16",
+      "ADD16",
+    ];
+    outer2: for (const from of bytes.length >= 6 ? [0, 2] : [0]) {
+      const body = bytes.slice(from, bytes.length - 2);
+      const tail = bytes.slice(bytes.length - 2);
+      for (const alg of algs2) {
+        const expected = computeChecksum(alg, body);
+        for (const order of ["BADC", "ABCD"] as ByteOrder[]) {
+          const actual = readBigEndian(undoOrder(tail, order), false);
+          if (expected === actual) {
+            crcMatch = { alg, size: 2, from, byteOrder: order };
+            break outer2;
+          }
+        }
+      }
+    }
+    if (!crcMatch) {
+      const algs1: ChecksumAlgorithm[] = [
+        "ADD8",
+        "XOR8",
+        "BCC",
+        "INV8",
+        "NEG8",
+        "LRC",
+        "CRC8",
+        "CRC8/MAXIM",
+        "CRC8/SAE-J1850",
+        "CRC8/ROHC",
+      ];
+      outer1: for (const from of bytes.length >= 5 ? [0, 2] : [0]) {
+        const body = bytes.slice(from, bytes.length - 1);
+        const tailVal = bytes[bytes.length - 1];
+        for (const alg of algs1) {
+          if (computeChecksum(alg, body) === tailVal) {
+            crcMatch = { alg, size: 1, from, byteOrder: "ABCD" };
+            break outer1;
+          }
+        }
+      }
+    }
+  }
+
+  const payloadEnd = crcMatch ? bytes.length - crcMatch.size : bytes.length;
+  const fields: PdlField[] = [];
+  const pushNum = (name: string, start: number, size: number, desc: string, extra?: Partial<PdlField>) => {
+    const seg = bytes.slice(start, start + size);
+    const val = seg.reduce((acc, b) => (acc << 8) | b, 0);
+    fields.push({
+      id: makeId(fields.length),
+      name,
+      type: "uint",
+      size,
+      offset: start,
+      byteOrder: size > 1 ? "ABCD" : undefined,
+      value: val,
+      valueFormat: "hex",
+      desc,
+      ...extra,
+    });
+  };
+  const pushHeader = (start: number, size: number) => {
+    const seg = bytes.slice(start, start + size);
+    fields.push({
+      id: makeId(fields.length),
+      name: "header",
+      type: "bytes",
+      size,
+      offset: start,
+      value: 0,
+      valueFormat: "hex",
+      hex: toHex(seg),
+      desc: "帧头（固定）",
+    });
+  };
+
+  let cursor = 0;
+  let hasCmd = false;
+
+  // 2. 识别典型协议头（Modbus / 帧头+长度(+反码) / 通用帧头）
+  if (crcMatch?.alg === "CRC16/MODBUS" && payloadEnd >= 4 && crcMatch.from === 0) {
+    pushNum("addr", 0, 1, "从站地址");
+    pushNum("func", 1, 1, "功能码");
+    cursor = 2;
+    hasCmd = true;
+  } else if (payloadEnd >= 3 && bytes[2] === bytes.length) {
+    pushHeader(0, 2);
+    pushNum("len", 2, 1, "整帧长度", { auto: "frameLength" });
+    cursor = 3;
+    if (cursor < payloadEnd && bytes[cursor] === ((0xff - bytes.length) & 0xff)) {
+      pushNum("lenInv", cursor, 1, "长度反码", { valueExpr: "0xFF - len" });
+      cursor++;
+    } else if (cursor < payloadEnd && bytes[cursor] === ((0x100 - bytes.length) & 0xff)) {
+      pushNum("lenComp", cursor, 1, "长度补码", { valueExpr: "0x100 - len" });
+      cursor++;
+    }
+  } else if (payloadEnd >= 2 && bytes[1] === bytes.length) {
+    pushHeader(0, 1);
+    pushNum("len", 1, 1, "整帧长度", { auto: "frameLength" });
+    cursor = 2;
+  } else if (payloadEnd >= 4) {
+    pushHeader(0, 2);
+    cursor = 2;
+  } else if (payloadEnd >= 3) {
+    pushHeader(0, 1);
+    cursor = 1;
+  } else {
+    for (let i = 0; i < payloadEnd; i++) {
+      pushNum(i === 0 ? "addr" : `data${i}`, i, 1, i === 0 ? "地址/命令" : "数据");
+    }
+    cursor = payloadEnd;
+  }
+
+  // 3. 拆分剩余命令与数据字段（优先拆为 1B cmd + 1B/2B dataN）
+  let rem = payloadEnd - cursor;
+  if (rem >= 2 && !hasCmd) {
+    pushNum("cmd", cursor, 1, "命令字");
+    cursor += 1;
+    rem -= 1;
+    hasCmd = true;
+  }
+  let dataIdx = 1;
+  while (rem > 0) {
+    const sz = rem === 1 || (rem >= 3 && rem % 2 === 1) ? 1 : 2;
+    pushNum(`data${dataIdx++}`, cursor, sz, sz === 2 ? "数据（2字节）" : "数据");
+    cursor += sz;
+    rem -= sz;
+  }
+
+  // 4. 帧尾校验字段
+  if (crcMatch) {
+    fields.push({
+      id: makeId(fields.length),
+      name: crcMatch.size === 2 ? "crc16" : "sum",
+      type: "crc",
+      size: crcMatch.size,
+      offset: payloadEnd,
+      byteOrder: crcMatch.byteOrder,
+      value: 0,
+      valueFormat: "hex",
+      desc: crcMatch.alg,
+    });
+  }
+
+  const headerField = fields.find((f) => f.name === "header" && f.hex);
+  return {
+    fields,
+    checksumAlgorithm: crcMatch?.alg,
+    checksumFrom: crcMatch?.from ?? 0,
+    framingMode: "fixed",
+    prefix: headerField?.hex,
+  };
 }
