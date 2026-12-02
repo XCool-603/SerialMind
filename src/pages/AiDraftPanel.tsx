@@ -104,8 +104,36 @@ export function AiDraftPanel() {
   const [modelList, setModelList] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [name, setName] = useState("AI 通信协议");
+  const [draftMsgIdx, setDraftMsgIdx] = useState(0);
 
-  const preview = useMemo(() => (draft ? previewBytes(draft) : "—"), [draft]);
+  /** 扁平化展示草稿里的所有协议 / 报文，避免多协议/多指令时只能看到第一条 */
+  const draftEntries = useMemo(() => {
+    if (!draft) return [];
+    const list: { key: string; label: string; proto: typeof draft.protocol; msg: typeof draft.protocol.messages[0] }[] = [];
+    const ps = draft.protocols?.length ? draft.protocols : [draft.protocol];
+    ps.forEach((p, pi) => {
+      p.messages.forEach((m, mi) => {
+        list.push({
+          key: `${pi}-${mi}`,
+          label: ps.length > 1 ? `${p.name}·${m.name}` : m.name,
+          proto: p,
+          msg: m,
+        });
+      });
+    });
+    return list;
+  }, [draft]);
+
+  const activeDraftEntry = draftEntries[Math.min(draftMsgIdx, Math.max(0, draftEntries.length - 1))];
+
+  const preview = useMemo(() => {
+    if (!activeDraftEntry) return draft ? previewBytes(draft) : "—";
+    try {
+      return previewBytes({ ...draft!, protocol: { ...activeDraftEntry.proto, messages: [activeDraftEntry.msg] } });
+    } catch {
+      return "—";
+    }
+  }, [draft, activeDraftEntry]);
 
   // 打开面板时若在用例模式且无草稿，自动跑一次示例
   useEffect(() => {
@@ -121,6 +149,7 @@ export function AiDraftPanel() {
   const runProtocolLocal = () => {
     setErr("");
     setBusy(true);
+    setDraftMsgIdx(0);
     try {
       setDraft(localDraft(doc));
     } catch (e) {
@@ -133,9 +162,16 @@ export function AiDraftPanel() {
 
   const runProtocolRemote = async () => {
     setErr("");
+    setDraftMsgIdx(0);
     if (!cfg.apiKey.trim()) {
-      setErr("未配置 API Key：可在下方「DeepSeek 模型设置」中填写，或使用本地确定性抽取");
       setShowCfg(true);
+      try {
+        const fallback = localDraft(doc);
+        setDraft(fallback);
+        setErr("未配置 DeepSeek API Key，请在上方设置中填写 Key；已先用本地规则为您智能解析");
+      } catch {
+        setErr("未配置 DeepSeek API Key：请在上方设置中填写，或点击「本地抽取（无需Key）」");
+      }
       return;
     }
     setProgress(`正在请求 ${resolveChatUrl(cfg.baseUrl)} …（最多 60 秒，失败会自动回退本地抽取）`);
@@ -143,24 +179,24 @@ export function AiDraftPanel() {
     try {
       saveAiConfig(cfg);
       const remote = await remoteDraft(doc, cfg);
-      // 模型给的通用帧常常对不上样例（多指令协议），本地解析反而更准：
-      // 远程认为能对上就直接用；对不上时优先选本地能对上的那份
       let chosen = remote;
       try {
         const local = localDraft(doc);
+        const remoteCount = (remote.protocols?.length ?? 1) * (remote.protocol.messages.length || 1);
+        const localCount = (local.protocols?.length ?? 1) * (local.protocol.messages.length || 1);
         const localBetter =
           (!remote.roundTripOk && local.roundTripOk) ||
-          (remote.protocol.messages.length === 1 && local.protocol.messages.length > 1);
+          (remoteCount === 1 && localCount > 1);
         if (localBetter) {
           chosen = local;
-          setErr("模型给的是通用帧结构，示例帧对不上；已改用本地规则抽取的结果（按指令拆成多条报文）");
+          setErr("模型仅返回单条通用帧，已改用本地规则按指令拆成多条报文");
         }
       } catch {
         /* 本地失败就用远程结果 */
       }
       setDraft(chosen);
     } catch (e) {
-      setErr(`DeepSeek 调用失败：${(e as Error).message}，已自动使用本地规则抽取`);
+      setErr(`DeepSeek 调用失败：${(e as Error).message}，已自动回退本地规则抽取`);
       try {
         setDraft(localDraft(doc));
       } catch {
@@ -172,13 +208,25 @@ export function AiDraftPanel() {
     }
   };
 
-  const applyProtocol = () => {
+  const applyProtocol = (splitAsSeparate = false) => {
     if (!draft) return;
-    const list = draft.protocols?.length
-      ? draft.protocols
-      : [draftToProtocol(draft, activeProductId, name.trim() || "AI 协议")];
-    for (const p of list) {
-      applyDraft({ ...p, productId: activeProductId, id: `${p.id}-${Math.random().toString(16).slice(2, 6)}` });
+    if (splitAsSeparate && draftEntries.length > 1) {
+      for (const entry of draftEntries) {
+        applyDraft({
+          ...entry.proto,
+          productId: activeProductId,
+          id: `${entry.proto.id}-${Math.random().toString(16).slice(2, 6)}`,
+          name: entry.msg.name || entry.proto.name,
+          messages: [{ ...entry.msg }],
+        });
+      }
+    } else {
+      const list = draft.protocols?.length
+        ? draft.protocols
+        : [draftToProtocol(draft, activeProductId, name.trim() || "AI 协议")];
+      for (const p of list) {
+        applyDraft({ ...p, productId: activeProductId, id: `${p.id}-${Math.random().toString(16).slice(2, 6)}` });
+      }
     }
     setDraft(null);
     toggleAi();
@@ -374,6 +422,21 @@ export function AiDraftPanel() {
           </div>
 
           <span className="spacer" />
+          <button
+            type="button"
+            className="tag-mini"
+            style={{
+              cursor: "pointer",
+              color: cfg.apiKey.trim() ? "var(--green)" : "var(--amber)",
+              borderColor: cfg.apiKey.trim() ? "#86efac" : "#fcd34d",
+              background: cfg.apiKey.trim() ? "var(--bg-green)" : "var(--bg-amber)",
+              fontWeight: 600,
+            }}
+            onClick={() => setShowCfg((v) => !v)}
+            title="点击展开/收起 DeepSeek API Key 与模型配置"
+          >
+            {cfg.apiKey.trim() ? "✓ DeepSeek Key 已配" : "⚠ 未填 API Key · 点此配置"}
+          </button>
           <span className="tag-mini" style={{ color: "var(--purple)", borderColor: "rgba(168,85,247,0.3)" }}>
             ⚡ DeepSeek 原生兼容
           </span>
@@ -381,6 +444,117 @@ export function AiDraftPanel() {
             <Icon cp={IC.close} size={13} color="var(--t3)" />
           </button>
         </div>
+
+        {/* 置顶状态/错误与 DeepSeek 配置浮层，避免小屏被挤到底部看不见 */}
+        {progress && (
+          <div className="ai-err" style={{ color: "var(--accent)", background: "var(--bg-blue)", borderBottom: "1px solid #bfdbfe", borderTop: "none" }}>
+            <Icon cp={IC.history} size={11} color="var(--accent)" />
+            <span>{progress} 已等待 {elapsed} 秒</span>
+          </div>
+        )}
+
+        {err && (
+          <div className="ai-err" style={{ borderTop: "none", borderBottom: "1px solid #fecaca" }}>
+            <Icon cp={IC.warn} size={11} color="var(--red)" />
+            <span>{err}</span>
+          </div>
+        )}
+
+        {showCfg && (
+          <div style={{ padding: "10px 16px", background: "var(--bg-panel-2)", borderBottom: "1px solid var(--line-2)", flex: "none" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--t1)" }}>DeepSeek / OpenAI 兼容模型设置</span>
+              <button className="btn sm" onClick={() => setShowCfg(false)}>收起设置</button>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11 }}>
+                <span>Base URL:</span>
+                <input
+                  className="proto-input"
+                  style={{ width: 210 }}
+                  value={cfg.baseUrl}
+                  onChange={(e) => setCfg({ ...cfg, baseUrl: e.target.value })}
+                />
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11 }}>
+                <span>API Key:</span>
+                <input
+                  className="proto-input"
+                  type="password"
+                  placeholder="sk-..."
+                  style={{ width: 190 }}
+                  value={cfg.apiKey}
+                  onChange={(e) => setCfg({ ...cfg, apiKey: e.target.value })}
+                />
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11 }}>
+                <span>Model:</span>
+                <input
+                  className="proto-input"
+                  style={{ width: 115 }}
+                  value={cfg.model}
+                  onChange={(e) => setCfg({ ...cfg, model: e.target.value })}
+                />
+                <button
+                  className="btn sm"
+                  disabled={loadingModels}
+                  title="从 Base URL 的 /v1/models 拉取它支持的模型 id"
+                  onClick={async () => {
+                    setLoadingModels(true);
+                    const r = await listAiModels(cfg);
+                    setLoadingModels(false);
+                    if (r.ok) { setModelList(r.models); setTestMsg({ ok: true, message: r.message }); }
+                    else setTestMsg({ ok: false, message: r.message });
+                  }}
+                >
+                  {loadingModels ? "拉取中…" : "拉取模型"}
+                </button>
+                {modelList.length > 0 && (
+                  <select
+                    className="cell-select"
+                    style={{ height: 24, fontSize: 11, maxWidth: 180 }}
+                    value={modelList.includes(cfg.model) ? cfg.model : ""}
+                    onChange={(e) => setCfg({ ...cfg, model: e.target.value })}
+                  >
+                    <option value="">选模型…</option>
+                    {modelList.map((m) => (
+                      <option key={m} value={m}>{m}</option>
+                    ))}
+                  </select>
+                )}
+              </div>
+              <button
+                className="btn sm"
+                disabled={testing}
+                onClick={async () => {
+                  setTesting(true);
+                  setTestMsg(null);
+                  const r = await testAiConfig(cfg);
+                  setTestMsg(r);
+                  setTesting(false);
+                  if (r.ok) saveAiConfig(cfg);
+                }}
+              >
+                {testing ? "测试中…" : "测试连通性"}
+              </button>
+              <button
+                className="btn sm"
+                onClick={() => {
+                  saveAiConfig(cfg);
+                  setTestMsg({ ok: true, message: "已保存到本机" });
+                }}
+              >
+                保存配置
+              </button>
+              <span style={{ fontSize: 10, color: "var(--t4)" }}>→ {resolveChatUrl(cfg.baseUrl)}</span>
+              {testMsg && (
+                <span style={{ fontSize: 11, color: testMsg.ok ? "var(--green)" : "var(--red)" }}>
+                  {testMsg.message}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* 主体根据 mode 动态展示 */}
         <div className="ai-body">
@@ -553,11 +727,27 @@ export function AiDraftPanel() {
               <div className="ai-col">
                 <div className="ai-col-title">
                   ② 草稿字段
-                  {draft && <span className="tag-mini">{draft.protocol.messages[0].fields.length} 字段</span>}
+                  {activeDraftEntry && <span className="tag-mini">{activeDraftEntry.msg.fields.length} 字段</span>}
+                  {draftEntries.length > 1 && <span className="pill green">共 {draftEntries.length} 条报文</span>}
                   <span className="spacer" />
                 </div>
+                {draftEntries.length > 1 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4, flex: "none" }}>
+                    {draftEntries.map((ent, idx) => (
+                      <button
+                        key={ent.key}
+                        type="button"
+                        className={idx === Math.min(draftMsgIdx, draftEntries.length - 1) ? "chip active" : "chip"}
+                        style={{ height: 22, fontSize: 10 }}
+                        onClick={() => setDraftMsgIdx(idx)}
+                      >
+                        {ent.label} ({ent.msg.fields.length})
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {(draft?.issues?.length ?? 0) > 0 && (
-                  <div style={{ margin: "4px 0 8px", display: "flex", flexDirection: "column", gap: 3 }}>
+                  <div style={{ margin: "2px 0 4px", display: "flex", flexDirection: "column", gap: 3 }}>
                     {draft!.issues.map((it, idx) => (
                       <div key={idx} style={{ fontSize: 10, color: it.level === "error" ? "var(--red)" : it.level === "warn" ? "var(--amber, #eab308)" : "var(--green)" }}>
                         {it.level === "error" ? "✗ " : it.level === "warn" ? "! " : "✓ "}{it.text}
@@ -572,21 +762,25 @@ export function AiDraftPanel() {
                     <table className="dt" style={{ background: "transparent" }}>
                       <thead>
                         <tr>
-                          <th style={{ width: 40 }}>offset</th>
+                          <th style={{ width: 38 }}>偏移</th>
                           <th>字段名</th>
                           <th style={{ width: 66 }}>类型</th>
-                          <th style={{ width: 42 }}>长度</th>
+                          <th style={{ width: 38 }}>长度</th>
+                          <th>值 / 表达式</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {draft.protocol.messages[0].fields.map((f) => (
+                        {(activeDraftEntry?.msg.fields ?? draft.protocol.messages[0].fields).map((f) => (
                           <tr key={f.id}>
                             <td className="num">{f.offset < 0 ? "—" : f.offset}</td>
-                            <td className="name">{f.name}</td>
+                            <td className="name" title={f.desc ?? ""}>{f.name}</td>
                             <td>
                               <span className={f.type === "crc" ? "type-pill crc" : "type-pill"}>{f.type}</span>
                             </td>
                             <td className="num">{f.size}</td>
+                            <td className="num" style={{ fontSize: 10, color: "var(--t3)" }}>
+                              {f.hex ?? (f.auto ? "自动长度" : f.valueExpr ?? (f.value !== undefined ? `0x${Number(f.value).toString(16).toUpperCase().padStart(2, "0")}` : "0"))}
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -601,8 +795,20 @@ export function AiDraftPanel() {
                   ③ 校验验证
                   <span className="spacer" />
                   {draft && (
-                    <span className={draft.roundTripOk ? "pill green" : "pill red"}>
-                      {draft.roundTripOk ? "round-trip 通过" : "round-trip 未通过"}
+                    <span
+                      className={
+                        draft.roundTripOk
+                          ? "pill green"
+                          : draft.sample.length === 0
+                            ? "pill"
+                            : "pill red"
+                      }
+                    >
+                      {draft.roundTripOk
+                        ? "round-trip 通过"
+                        : draft.sample.length === 0
+                          ? "组包预览可用（无样例帧）"
+                          : "round-trip 未通过"}
                     </span>
                   )}
                 </div>
@@ -612,19 +818,24 @@ export function AiDraftPanel() {
                       <div className="ai-kv">
                         <span>样例帧</span>
                         <span className="preview-hex" style={{ color: "var(--t1)" }}>
-                          {sampleHex || "—"}
+                          {sampleHex || "未提供（不影响保存使用）"}
                         </span>
                       </div>
                       <div className="ai-kv">
-                        <span>组包结果</span>
-                        <span className="preview-hex" style={{ color: draft.roundTripOk ? "var(--green)" : "var(--red)" }}>
+                        <span>组包预览{activeDraftEntry ? ` (${activeDraftEntry.label})` : ""}</span>
+                        <span
+                          className="preview-hex"
+                          style={{
+                            color: draft.sample.length === 0 || draft.roundTripOk ? "var(--accent)" : "var(--red)",
+                          }}
+                        >
                           {preview}
                         </span>
                       </div>
                       <div className="ai-kv">
                         <span>校验算法</span>
                         <span className="preview-hex" style={{ color: "var(--green)" }}>
-                          {draft.usedChecksum}
+                          {activeDraftEntry?.proto.checksum.algorithm ?? draft.usedChecksum}
                         </span>
                       </div>
                     </>
@@ -740,119 +951,6 @@ export function AiDraftPanel() {
           )}
         </div>
 
-        {/* 远程请求中的即时反馈 */}
-        {progress && (
-          <div className="ai-err" style={{ color: "var(--accent)" }}>
-            <Icon cp={IC.history} size={11} color="var(--accent)" />
-            <span>{progress} 已等待 {elapsed} 秒</span>
-          </div>
-        )}
-
-        {/* 错误提示 */}
-        {err && (
-          <div className="ai-err">
-            <Icon cp={IC.warn} size={11} color="var(--red)" />
-            <span>{err}</span>
-          </div>
-        )}
-
-        {/* DeepSeek API 配置浮层 */}
-        {showCfg && (
-          <div style={{ padding: "12px 16px", background: "var(--bg-panel-2)", borderTop: "1px solid var(--line-2)", borderBottom: "1px solid var(--line-2)" }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--t1)" }}>DeepSeek / OpenAI 兼容模型设置</span>
-              <button className="btn sm" onClick={() => setShowCfg(false)}>收起设置</button>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11 }}>
-                <span>Base URL:</span>
-                <input
-                  className="proto-input"
-                  style={{ width: 220 }}
-                  value={cfg.baseUrl}
-                  onChange={(e) => setCfg({ ...cfg, baseUrl: e.target.value })}
-                />
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11 }}>
-                <span>API Key:</span>
-                <input
-                  className="proto-input"
-                  type="password"
-                  placeholder="sk-..."
-                  style={{ width: 200 }}
-                  value={cfg.apiKey}
-                  onChange={(e) => setCfg({ ...cfg, apiKey: e.target.value })}
-                />
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11 }}>
-                <span>Model:</span>
-                <input
-                  className="proto-input"
-                  style={{ width: 120 }}
-                  value={cfg.model}
-                  onChange={(e) => setCfg({ ...cfg, model: e.target.value })}
-                />
-                <button
-                  className="btn sm"
-                  disabled={loadingModels}
-                  title="从 Base URL 的 /v1/models 拉取它支持的模型 id"
-                  onClick={async () => {
-                    setLoadingModels(true);
-                    const r = await listAiModels(cfg);
-                    setLoadingModels(false);
-                    if (r.ok) { setModelList(r.models); setTestMsg({ ok: true, message: r.message }); }
-                    else setTestMsg({ ok: false, message: r.message });
-                  }}
-                >
-                  {loadingModels ? "拉取中…" : "拉取模型"}
-                </button>
-                {modelList.length > 0 && (
-                  <select
-                    className="cell-select"
-                    style={{ height: 24, fontSize: 11, maxWidth: 200 }}
-                    value={modelList.includes(cfg.model) ? cfg.model : ""}
-                    onChange={(e) => setCfg({ ...cfg, model: e.target.value })}
-                  >
-                    <option value="">选模型…</option>
-                    {modelList.map((m) => (
-                      <option key={m} value={m}>{m}</option>
-                    ))}
-                  </select>
-                )}
-              </div>
-              <button
-                className="btn sm"
-                disabled={testing}
-                onClick={async () => {
-                  setTesting(true);
-                  setTestMsg(null);
-                  const r = await testAiConfig(cfg);
-                  setTestMsg(r);
-                  setTesting(false);
-                  if (r.ok) saveAiConfig(cfg);
-                }}
-              >
-                {testing ? "测试中…" : "测试连通性"}
-              </button>
-              <button
-                className="btn sm"
-                onClick={() => {
-                  saveAiConfig(cfg);
-                  setTestMsg({ ok: true, message: "已保存到本机" });
-                }}
-              >
-                保存配置
-              </button>
-              <span style={{ fontSize: 10, color: "var(--t4)" }}>→ {resolveChatUrl(cfg.baseUrl)}</span>
-              {testMsg && (
-                <span style={{ fontSize: 11, color: testMsg.ok ? "var(--green)" : "var(--red)" }}>
-                  {testMsg.message}
-                </span>
-              )}
-            </div>
-          </div>
-        )}
-
         {/* 底部应用栏 */}
         <div className="ai-foot">
           <span className="ai-hint">生成后直接写入当前工作空间，随时可以在界面中继续调整。</span>
@@ -869,12 +967,18 @@ export function AiDraftPanel() {
             <>
               <input
                 className="dlg-input"
-                style={{ width: 180 }}
+                style={{ width: 170 }}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="协议名称"
               />
-              <button className="btn-primary" disabled={!draft} onClick={applyProtocol}>
+              {draftEntries.length > 1 && (
+                <button className="btn" disabled={!draft} onClick={() => applyProtocol(true)}>
+                  <Icon cp={IC.split} size={12} color="var(--accent)" />
+                  <span>拆分为 {draftEntries.length} 个独立协议</span>
+                </button>
+              )}
+              <button className="btn-primary" disabled={!draft} onClick={() => applyProtocol(false)}>
                 <Icon cp={IC.check} size={12} color="#fff" />
                 <span>应用到通信协议</span>
               </button>

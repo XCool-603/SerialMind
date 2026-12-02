@@ -469,62 +469,303 @@ function mergeBytePairs(fields: PdlField[]): PdlField[] {
   }
   return out;
 }
-/** 解析 Excel/TSV 粘贴的「多报文协议表」：每行一条报文，DATA1..DATAn 为字段 */
-type TsvGroups = { head: string; dir: string; names: string[] }[];
+/** 按 Excel/文本多行引号安全切分记录（不拆断 "..." 引号内的换行） */
+function splitQuotedRecords(text: string): string[] {
+  const records: string[] = [];
+  let cur = "";
+  let inQuote = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      if (inQuote && text[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuote = !inQuote;
+        cur += ch;
+      }
+      continue;
+    }
+    if ((ch === "\n" || ch === "\r") && !inQuote) {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      if (cur.trim()) records.push(cur);
+      cur = "";
+      continue;
+    }
+    if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      cur += " ";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) records.push(cur);
+  return records;
+}
+
+/** 把一行（TSV 或带引号的空格分隔行）拆成单元格 */
+function splitRowCells(record: string): string[] {
+  if (record.includes("\t")) {
+    return record
+      .split("\t")
+      .map((c) => c.trim().replace(/^"(.*)"$/, "$1").trim())
+      .filter((c) => c.length > 0);
+  }
+  const out: string[] = [];
+  const re = /"([^"]*)"|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(record))) {
+    const val = (m[1] !== undefined ? m[1] : m[2]).trim();
+    if (val) out.push(val);
+  }
+  return out;
+}
+
+/** 从单元格文字提取干净字段名与附加属性（位段/枚举/长度/缩放） */
+function parseSmartDataCell(rawCell: string, seq: number): Partial<PdlField> & { isChecksum?: boolean; checksumAlg?: ChecksumAlgorithm } {
+  const cell = rawCell.trim();
+  if (/^(?:总加和|累加和|校验和?|sum\d*|add\d*|xor\d*|crc\d*)$/i.test(cell)) {
+    const isXor = /xor/i.test(cell);
+    const isCrc16 = /crc16|modbus/i.test(cell);
+    return {
+      isChecksum: true,
+      checksumAlg: isCrc16 ? "CRC16/MODBUS" : isXor ? "XOR8" : "ADD8",
+    };
+  }
+  if (/^0x[0-9A-Fa-f]{2}$/i.test(cell)) {
+    const b = parseInt(cell.slice(2), 16);
+    const hex = b.toString(16).toUpperCase().padStart(2, "0");
+    return {
+      name: `fixed_${hex}`,
+      type: "bytes",
+      size: 1,
+      hex,
+      value: b,
+      desc: `固定字节 ${cell}`,
+    };
+  }
+  // 提取短名称：先取首段（遇到 bit / BIT / 0- / ( / N*1 截断）
+  const nameMatch = cell.match(/^([^\s(（:：]+)/);
+  let name = (nameMatch?.[1] ?? `data${seq}`).replace(/["'“”]/g, "").slice(0, 14);
+  if (!name || /^\d+$/.test(name)) name = `data${seq}`;
+
+  // 推断长度：含 bit8..bit15 / BIT15 / 2字节 -> 2字节；含 4字节 -> 4字节；默认 1字节
+  let size = 1;
+  if (/bit\s*(?:8|9|1[0-5])\b|2\s*字节|uint16|u16/i.test(cell)) size = 2;
+  else if (/bit\s*(?:1[6-9]|2\d|3[01])\b|4\s*字节|uint32|u32/i.test(cell)) size = 4;
+
+  // 位段与枚举提取
+  const hasBit = /bit\s*\d+/i.test(cell);
+  const enumMap: Record<number, string> = {};
+  const enumRe = /(?:^|[\s(（,;])(?:0x)?(\d{1,2})\s*[-=：:]\s*([^\s)）,;]+)/g;
+  let em: RegExpExecArray | null;
+  while ((em = enumRe.exec(cell))) {
+    // 排除 BIT0-7 或 0-100 这种范围
+    if (/^\d+$/.test(em[2]) || /^bit/i.test(em[2])) continue;
+    enumMap[Number(em[1])] = em[2];
+  }
+  const hasEnum = Object.keys(enumMap).length >= 2;
+
+  const scaleM = cell.match(/0\s*-\s*(\d+)\s*[（(]\s*0\s*-\s*(\d+(?:\.\d+)?)/);
+  let scale: number | undefined;
+  if (scaleM) {
+    const rawMax = Number(scaleM[1]);
+    const physMax = Number(scaleM[2]);
+    if (rawMax > 0 && physMax > 0 && rawMax !== physMax) scale = rawMax / physMax;
+  }
+
+  return {
+    name,
+    type: hasBit ? "bitfield" : hasEnum ? "enum" : "uint",
+    size,
+    byteOrder: size > 1 ? "ABCD" : undefined,
+    bits: hasBit ? cell.replace(/\s+/g, " ") : undefined,
+    enumMap: hasEnum ? enumMap : undefined,
+    scale,
+    value: 0,
+    desc: cell.replace(/\s+/g, " "),
+  };
+}
+
+/** 解析 Excel/TSV/空格表格的「多报文/多协议文本」：支持多行引号单元、方向->功能、0x头/反码/n/255-n/0x指令/总加和 */
+type TsvGroups = { head: string; dir: string; names: string[]; checksumAlg: ChecksumAlgorithm }[];
 function extractTsvMessages(text: string): { msgs: PdlMessage[]; groups: TsvGroups } | null {
-  const lines = text.split(/\r?\n/);
+  const records = splitQuotedRecords(text);
   const msgs: PdlMessage[] = [];
   const groups: TsvGroups = [];
   const stripMark = (s: string) => s.replace(/[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳⑾⑿⒀⒁⒂⒃⒄⒅⒆⒇]|（\d+）|\(\d+\)/g, "").trim();
 
-  for (const line of lines) {
-    if (!line.includes("\t")) continue;
-    const cells = line.split("\t").map((c) => c.trim());
-    if (cells.length < 8) continue;
-    const cmd = cells[6];
-    if (!/^0x[0-9A-Fa-f]{2}$/.test(cmd)) continue;
+  for (const rec of records) {
+    const cleanedRec = rec.replace(/^(?:请)?(?:帮我)?(?:添加|生成|创建|新建|解析)(?:几个|以下|下面|如下)?协议\s*[:：]?\s*/, "");
+    const rawCells = splitRowCells(cleanedRec);
+    if (rawCells.length < 6) continue;
 
-    const head = cells[2].replace(/[^0-9A-Fa-f]/g, "");
-    const headInv = cells[3].replace(/[^0-9A-Fa-f]/g, "");
-    const dir = cells[0];
-    const fnName = stripMark(cells[1] || "") || `指令${cmd}`;
-    if (!head || head.length !== 2) continue;
+    // 合并形如 ["CSVS", "->操作控制板"] 的方向 token
+    const cells: string[] = [];
+    for (let i = 0; i < rawCells.length; i++) {
+      const cur = rawCells[i];
+      const next = rawCells[i + 1];
+      if (next && (/^[-=]*>$/.test(next) || /^->|^→/.test(next)) && cells.length === 0) {
+        cells.push(`${cur} ${next}`.replace(/\s*->\s*/g, " → "));
+        i++;
+      } else {
+        cells.push(cur);
+      }
+    }
 
+    // 在行里找帧头(0xHH)和长度/指令锚点
+    const isHexByte = (s: string) => /^0x[0-9A-Fa-f]{2}$/i.test(s);
+    let headIdx = -1;
+    let cmdIdx = -1;
+    for (let i = 1; i < cells.length - 2; i++) {
+      if (!isHexByte(cells[i])) continue;
+      // 经典 0xHead [0xHeadInv] [n] [255-n] 0xCmd
+      for (let j = i + 1; j <= Math.min(i + 4, cells.length - 1); j++) {
+        if (j >= i + 2 && isHexByte(cells[j])) {
+          headIdx = i;
+          cmdIdx = j;
+          break;
+        }
+      }
+      if (headIdx >= 0) break;
+    }
+    if (headIdx < 0 || cmdIdx < 0) continue;
+
+    const prefixCells = cells.slice(0, headIdx);
+    const fnName = stripMark(prefixCells[prefixCells.length - 1] || "") || `指令${cells[cmdIdx]}`;
+    const dir = prefixCells.length > 1 ? prefixCells.slice(0, -1).join(" ").replace(/\s*->\s*/g, " → ").trim() : "";
+
+    const headByte = parseInt(cells[headIdx].slice(2), 16);
+    const headHex = headByte.toString(16).toUpperCase().padStart(2, "0");
     const mId = msgs.length;
     const fields: PdlField[] = [
-      { id: `h${mId}`, name: "head", type: "bytes", size: 1, offset: 0, hex: head.toUpperCase(), desc: `数据头（${dir || "固定"}）` },
-      { id: `hi${mId}`, name: "headInv", type: "bytes", size: 1, offset: 1, hex: headInv.toUpperCase(), desc: "头反码" },
-      { id: `len${mId}`, name: "len", type: "uint", size: 1, offset: 2, auto: "frameLength", desc: "数据长度（自动）" },
-      { id: `li${mId}`, name: "lenInv", type: "uint", size: 1, offset: 3, valueExpr: "0xFF - len", desc: "长度反码（自动）" },
-      { id: `c${mId}`, name: "cmd", type: "uint", size: 1, offset: 4, value: parseInt(cmd, 16), desc: `指令 ${cmd}` },
-    ] as PdlField[];
+      { id: `h${mId}`, name: "head", type: "bytes", size: 1, offset: 0, hex: headHex, desc: `数据头（${dir || "固定"}）` } as PdlField,
+    ];
 
-    let off = 5;
+    let off = 1;
+    for (let k = headIdx + 1; k < cmdIdx; k++) {
+      const tok = cells[k];
+      if (isHexByte(tok)) {
+        const b = parseInt(tok.slice(2), 16);
+        const h2 = b.toString(16).toUpperCase().padStart(2, "0");
+        const isInv = (headByte ^ 0xff) === b;
+        fields.push({
+          id: `hi${mId}_${k}`,
+          name: isInv ? "headInv" : `head2`,
+          type: "bytes",
+          size: 1,
+          offset: off++,
+          hex: h2,
+          desc: isInv ? "头反码" : "扩展帧头",
+        } as PdlField);
+      } else if (/^(?:n|len|length|长度)$/i.test(tok)) {
+        fields.push({
+          id: `len${mId}_${k}`,
+          name: "len",
+          type: "uint",
+          size: 1,
+          offset: off++,
+          auto: "frameLength",
+          desc: "整帧长度（自动）",
+        } as PdlField);
+      } else if (/^(?:255|0xff)\s*-\s*(?:n|len|length|长度)$/i.test(tok)) {
+        fields.push({
+          id: `li${mId}_${k}`,
+          name: "lenInv",
+          type: "uint",
+          size: 1,
+          offset: off++,
+          valueExpr: "0xFF - len",
+          desc: "长度反码（自动）",
+        } as PdlField);
+      } else if (/^(?:256|0x100)\s*-\s*(?:n|len|length|长度)$/i.test(tok)) {
+        fields.push({
+          id: `lc${mId}_${k}`,
+          name: "lenComp",
+          type: "uint",
+          size: 1,
+          offset: off++,
+          valueExpr: "0x100 - len",
+          desc: "长度补码（自动）",
+        } as PdlField);
+      } else {
+        fields.push({
+          id: `pre${mId}_${k}`,
+          name: stripMark(tok).slice(0, 12) || `pre${k}`,
+          type: "uint",
+          size: 1,
+          offset: off++,
+          value: 0,
+          desc: tok,
+        } as PdlField);
+      }
+    }
+
+    const cmdVal = parseInt(cells[cmdIdx].slice(2), 16);
+    fields.push({
+      id: `c${mId}`,
+      name: "cmd",
+      type: "uint",
+      size: 1,
+      offset: off++,
+      value: cmdVal,
+      valueFormat: "hex",
+      desc: `指令 ${cells[cmdIdx].toUpperCase()}`,
+    } as PdlField);
+
     let seq = 0;
-    for (let i = 7; i < cells.length; i++) {
+    let checksumAlg: ChecksumAlgorithm = "ADD8";
+    for (let i = cmdIdx + 1; i < cells.length; i++) {
       const c = cells[i];
       if (!c) continue;
-      if (/^校验和?$/.test(c)) {
-        fields.push({ id: `s${mId}`, name: "sum", type: "crc", size: 1, offset: off, desc: "校验和（累加和，待确认算法）" } as PdlField);
+      const smart = parseSmartDataCell(c, ++seq);
+      if (smart.isChecksum) {
+        checksumAlg = smart.checksumAlg ?? "ADD8";
+        const sz = checksumAlg.startsWith("CRC16") || checksumAlg === "ADD16" ? 2 : 1;
+        fields.push({
+          id: `s${mId}`,
+          name: sz === 2 ? "crc16" : "sum",
+          type: "crc",
+          size: sz,
+          offset: off,
+          byteOrder: sz === 2 ? "BADC" : "ABCD",
+          desc: `${c}（${checksumAlg}）`,
+        } as PdlField);
+        off += sz;
         break;
       }
-      const nm = stripMark(c) || `data${++seq}`;
-      fields.push({ id: `d${mId}_${i}`, name: nm.slice(0, 12), type: "uint", size: 1, offset: off, desc: c } as PdlField);
-      off += 1;
+      const sz = smart.size ?? 1;
+      fields.push({
+        id: `d${mId}_${i}`,
+        name: stripMark(smart.name || "") || `data${seq}`,
+        type: smart.type ?? "uint",
+        size: sz,
+        offset: off,
+        byteOrder: smart.byteOrder,
+        bits: smart.bits,
+        enumMap: smart.enumMap,
+        scale: smart.scale,
+        hex: smart.hex,
+        value: smart.value ?? 0,
+        desc: smart.desc ?? c,
+      } as PdlField);
+      off += sz;
     }
 
     const merged = enrichFields(mergeBytePairs(fields), text);
     let o2 = 0;
-    for (const f of merged) { f.offset = o2; o2 += f.size; }
+    for (const f of merged) {
+      f.offset = o2;
+      o2 += f.size;
+    }
     msgs.push({ id: `m${mId}`, name: fnName, fields: merged });
 
-    const key = head.toUpperCase();
-    const g = groups.find((x) => x.head === key);
+    const g = groups.find((x) => x.head === headHex);
     if (g) {
       g.names.push(fnName);
       if (!g.dir && dir) g.dir = dir;
     } else {
-      groups.push({ head: key, dir, names: [fnName] });
+      groups.push({ head: headHex, dir, names: [fnName], checksumAlg });
     }
   }
   return msgs.length ? { msgs, groups } : null;
@@ -533,7 +774,7 @@ function extractTsvMessages(text: string): { msgs: PdlMessage[]; groups: TsvGrou
 export function localDraft(text: string): DraftResult {
   const sample = extractSample(text);
 
-  // 多报文表格（Excel 粘贴）：按「数据头」自动拆成多个协议
+  // 多报文表格（Excel / 带引号或空格粘贴）：按「数据头」自动拆成多个协议/报文
   const tsv = extractTsvMessages(text);
   if (tsv) {
     const byHead = new Map<string, PdlMessage[]>();
@@ -545,13 +786,14 @@ export function localDraft(text: string): DraftResult {
     const protos: PdlProtocol[] = [];
     let idx = 0;
     for (const [head, list] of byHead) {
-      const dir = tsv.groups.find((g) => g.head === head)?.dir ?? "";
+      const grp = tsv.groups.find((g) => g.head === head);
+      const alg = grp?.checksumAlg ?? "ADD8";
       protos.push({
         ...BINARY_PROTOCOL,
         id: `draft-${Date.now()}-${idx++}`,
-        name: dir ? dir.replace(/\s*->\s*/g, " → ").trim() : `协议 ${head}`,
+        name: grp?.dir ? grp.dir.replace(/\s*->\s*/g, " → ").trim() : `协议 ${head}`,
         version: "v1",
-        checksum: { algorithm: "ADD8", from: 0, to: "len-1", endian: "little" },
+        checksum: { algorithm: alg, from: 0, to: "len-1", endian: "little" },
         messages: list,
         sampleFrame: sample.length ? toHex(sample) : "",
         updatedAt: "刚刚",
@@ -564,9 +806,9 @@ export function localDraft(text: string): DraftResult {
       issues: [
         {
           level: "info",
-          text: `识别到 ${protos.length} 个协议 / ${tsv.msgs.length} 条报文：${protos
-            .map((p) => `${p.name}（${p.messages.length} 条）`)
-            .join("、")}。按数据头自动分组；校验算法按「累加和 ADD8」猜测，请在协议页确认`,
+          text: `识别到 ${protos.length} 个协议分组 / ${tsv.msgs.length} 条报文：${tsv.msgs
+            .map((m) => `${m.name}(${m.fields.length}字段)`)
+            .join("、")}。校验算法：${first.checksum.algorithm}`,
         },
       ],
     };
@@ -774,22 +1016,22 @@ export async function testAiConfig(cfg: AiConfig): Promise<{ ok: boolean; messag
   }
 }
 
-const SYSTEM_PROMPT = `你是串口协议抽取器。只输出一个 JSON 对象，不要 Markdown 代码块，不要解释。
-JSON 结构：
-{"fields":[{"name":"字段名","type":"uint|int|float|bool|enum|bytes|crc|reserved","size":字节数,"offset":偏移,"byteOrder":"ABCD|BADC|CDAB|DCBA","desc":"说明","confidence":0~1,"sourceSpan":"原文出处"}],"checksum":{"algorithm":"CRC16/MODBUS|CRC16/CCITT|SUM8|XOR8|LRC|null","confidence":0~1},"unresolved":["未确定项"]}
+const SYSTEM_PROMPT = `你是嵌入式串口协议抽取器。只输出一个合法 JSON 对象，严禁 Markdown 代码块或任何解释。
+如果文档只描述 1 条协议，输出 {"name":"协议名","checksum":{"algorithm":"ADD8|XOR8|CRC16/MODBUS|CRC16/CCITT|CRC8|null"},"fields":[...]}；
+如果文档包含多条协议或指令（例如心跳请求 0xB0、车头请求 0xB2、车厢请求 0xB3），必须输出：
+{"protocols":[{"name":"协议名","checksum":{"algorithm":"ADD8|XOR8|CRC16/MODBUS|null"},"fields":[{"name":"字段名","type":"uint|int|float|bool|enum|bitfield|bytes|crc","size":字节数,"offset":偏移,"byteOrder":"ABCD|DCBA","hex":"固定HEX(如CA)","value":默认值,"auto":"frameLength(仅长度n)","valueExpr":"0xFF - len(仅反码255-n)","enumMap":{"0":"停","1":"前进"},"enumMulti":true,"bits":"bit说明","desc":"完整说明"}]}],"unresolved":[]}
 规则：
-1. 文档没写清的校验算法，algorithm 必须为 null，不要猜。
-2. 每个字段必须给 sourceSpan 与 confidence。
-3. 字段偏移不得重叠，必须覆盖整帧。`;
+1. 固定帧头如 0xCA / 0x35 用 type:"bytes", hex:"CA"；整帧长度 n 用 auto:"frameLength"；长度反码 255-n 用 valueExpr:"0xFF - len"；指令码如 0xB0 用 value:176。
+2. 含 bit0-bit15 的位域用 size:2, type:"bitfield"；总加和/累加和用 type:"crc", size:1, checksum.algorithm:"ADD8"。
+3. 字段偏移按顺序连续递增，不得重叠。`;
 /** 从文档里看出帧结构关键词时，给模型一些确定性提示，减少它「不敢猜」的待确认项 */
 function frameHints(text: string): string {
   const hits: string[] = [];
-  if (/头反码/.test(text)) hits.push("头反码 = 0xFF - 数据头（1 字节）");
-  if (/长度反码/.test(text)) hits.push("长度反码 = 0xFF - 数据长度（1 字节）");
-  if (/数据头/.test(text)) hits.push("帧起始为「数据头」。不同数据头（如 DE21 / DB24）代表不同方向的协议");
-  if (/指令/.test(text) && /0x[0-9A-Fa-f]{2}/.test(text))
-    hits.push("每一行（每条指令 0xNN）都应输出成一条独立报文 message，name 用「功能说明」；不要把所有指令塞进一条报文的变长数据域");
-  if (/校验和|累加和/.test(text)) hits.push('校验算法优先按「累加和取低 8 位 ADD8」给出 checksum.algorithm = "ADD8"；范围是校验和之前的全部字节');
+  if (/头反码|0xFF\s*-\s*头/i.test(text)) hits.push("头反码 = 0xFF - 数据头（1 字节）");
+  if (/长度反码|255\s*-\s*n|0xFF\s*-\s*len/i.test(text)) hits.push("长度字段 n 设 auto='frameLength'，长度反码 255-n 设 valueExpr='0xFF - len'（1 字节）");
+  if (/数据头|->|→/.test(text)) hits.push("包含多条不同指令/请求时，请在 protocols 数组里为每条协议/指令单独输出一个协议对象");
+  if (/校验和|累加和|总加和/.test(text)) hits.push('总加和/累加和按「累加和取低 8 位 ADD8」给出 checksum.algorithm = "ADD8"，最后附加 1 字节 crc 字段 sum');
+  if (/bit\s*(?:8|9|1[0-5])/i.test(text)) hits.push("含 bit8~bit15 的位段必须设 size: 2");
   if (/\bH\b.*\bL\b|高字节|低字节/.test(text)) hits.push("成对的 H/L 字段合并成一个多字节字段，高字节在前 → byteOrder = \"ABCD\"");
   if (/示例帧|样例帧/.test(text)) hits.push("用示例帧反推字段总长度与偏移，务必让总长度等于示例帧字节数");
   if (!hits.length) return "";
@@ -890,6 +1132,56 @@ export function extractJsonBlock(raw: string): { value: unknown; error?: string 
 
   return { value: null, error: `模型没按 JSON 返回，内容是：${s.slice(0, 80)}…` };
 }
+type RemoteRawField = {
+  name: string;
+  type?: string;
+  size?: number;
+  offset?: number;
+  byteOrder?: string;
+  hex?: string;
+  value?: number;
+  auto?: string;
+  valueExpr?: string;
+  enumMap?: Record<string, string>;
+  enumMulti?: boolean;
+  bits?: string;
+  desc?: string;
+};
+
+function mapRemoteFields(raw: RemoteRawField[] | undefined, fallbackLen: number): PdlField[] {
+  const allowed: PdlField["type"][] = ["uint", "int", "float", "bool", "enum", "bitfield", "bytes", "string", "crc", "bcd"];
+  const list = (raw ?? []).map((f, i) => {
+    const t = allowed.includes(f.type as PdlField["type"]) ? (f.type as PdlField["type"]) : f.hex ? "bytes" : "uint";
+    const emap: Record<number, string> | undefined =
+      f.enumMap && typeof f.enumMap === "object"
+        ? Object.fromEntries(
+            Object.entries(f.enumMap)
+              .map(([k, v]) => [Number(k), String(v)] as const)
+              .filter(([k]) => Number.isFinite(k)),
+          )
+        : undefined;
+    return {
+      id: `${f.name || "f"}_${i}`,
+      name: f.name || `field${i + 1}`,
+      type: t,
+      size: Number(f.size) || 1,
+      offset: typeof f.offset === "number" ? f.offset : i,
+      byteOrder: (f.byteOrder as PdlField["byteOrder"]) ?? undefined,
+      hex: f.hex ? String(f.hex).replace(/^0x/i, "").toUpperCase() : undefined,
+      value: typeof f.value === "number" ? f.value : 0,
+      auto: f.auto === "frameLength" ? ("frameLength" as const) : undefined,
+      valueExpr: f.valueExpr || undefined,
+      enumMap: emap && Object.keys(emap).length ? emap : undefined,
+      enumMulti: f.enumMulti ? true : undefined,
+      bits: f.bits || undefined,
+      desc: f.desc,
+    } as PdlField;
+  });
+  return normalizeOffsets(
+    list.length ? list : [{ id: "payload", name: "payload", type: "bytes", size: Math.max(1, fallbackLen), offset: 0 }],
+  );
+}
+
 export async function remoteDraft(text: string, cfg: AiConfig): Promise<DraftResult> {
   const messages = [
     { role: "system", content: SYSTEM_PROMPT },
@@ -898,42 +1190,76 @@ export async function remoteDraft(text: string, cfg: AiConfig): Promise<DraftRes
   const picked = await chatJson(cfg, messages);
   if (!picked.value) throw new Error(picked.error ?? "模型返回无法解析");
   const parsed = picked.value as {
-    fields?: { name: string; type: string; size: number; offset?: number; byteOrder?: string; desc?: string; confidence?: number }[];
+    name?: string;
+    protocols?: { name?: string; fields?: RemoteRawField[]; checksum?: { algorithm?: string | null } }[];
+    messages?: { name?: string; fields?: RemoteRawField[] }[];
+    fields?: RemoteRawField[];
     checksum?: { algorithm?: string | null };
     unresolved?: string[];
   };
 
   const sample = extractSample(text);
-  const rawFields: PdlField[] = (parsed.fields ?? []).map((f, i) => ({
-    id: f.name,
-    name: f.name,
-    type: (["uint", "int", "float", "bool", "enum", "bytes", "crc", "reserved"].includes(f.type) ? f.type : "uint") as PdlField["type"],
-    size: Number(f.size) || 1,
-    offset: typeof f.offset === "number" ? f.offset : i,
-    byteOrder: (f.byteOrder as PdlField["byteOrder"]) ?? undefined,
-    value: 0,
-    desc: f.desc,
-  }));
+  const now = Date.now();
+  let protos: PdlProtocol[] = [];
 
-  const fields = normalizeOffsets(rawFields.length ? rawFields : [{ id: "payload", name: "payload", type: "bytes", size: Math.max(1, sample.length), offset: 0 }]);
-  const protocol: PdlProtocol = {
-    ...BINARY_PROTOCOL,
-    id: `draft-${Date.now()}`,
-    name: "AI 草稿协议（远程）",
-    version: "v1",
-    checksum: { algorithm: (parsed.checksum?.algorithm as ChecksumAlgorithm) ?? "CRC16/MODBUS", from: 0, to: "len-2", endian: "little" },
-    messages: [{ id: "status", name: "状态上报", fields }],
-    sampleFrame: sample.length ? toHex(sample) : "",
-    updatedAt: "刚刚",
-  };
+  if (Array.isArray(parsed.protocols) && parsed.protocols.length > 0) {
+    protos = parsed.protocols.map((rp, idx) => {
+      const flds = mapRemoteFields(rp.fields, sample.length);
+      const alg = (rp.checksum?.algorithm || parsed.checksum?.algorithm || "ADD8") as ChecksumAlgorithm;
+      return {
+        ...BINARY_PROTOCOL,
+        id: `draft-${now}-${idx}`,
+        name: rp.name || `AI 协议 ${idx + 1}`,
+        version: "v1",
+        checksum: { algorithm: alg, from: 0, to: "len-1", endian: "little" },
+        messages: [{ id: `m${idx}`, name: rp.name || `报文 ${idx + 1}`, fields: flds }],
+        sampleFrame: sample.length ? toHex(sample) : "",
+        updatedAt: "刚刚",
+      };
+    });
+  } else if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
+    const alg = (parsed.checksum?.algorithm || "ADD8") as ChecksumAlgorithm;
+    protos = [
+      {
+        ...BINARY_PROTOCOL,
+        id: `draft-${now}`,
+        name: parsed.name || "AI 草稿协议（远程）",
+        version: "v1",
+        checksum: { algorithm: alg, from: 0, to: "len-1", endian: "little" },
+        messages: parsed.messages.map((rm, idx) => ({
+          id: `m${idx}`,
+          name: rm.name || `报文 ${idx + 1}`,
+          fields: mapRemoteFields(rm.fields, sample.length),
+        })),
+        sampleFrame: sample.length ? toHex(sample) : "",
+        updatedAt: "刚刚",
+      },
+    ];
+  } else {
+    const flds = mapRemoteFields(parsed.fields, sample.length);
+    const alg = (parsed.checksum?.algorithm || "CRC16/MODBUS") as ChecksumAlgorithm;
+    protos = [
+      {
+        ...BINARY_PROTOCOL,
+        id: `draft-${now}`,
+        name: parsed.name || "AI 草稿协议（远程）",
+        version: "v1",
+        checksum: { algorithm: alg, from: 0, to: "len-2", endian: "little" },
+        messages: [{ id: "status", name: "状态上报", fields: flds }],
+        sampleFrame: sample.length ? toHex(sample) : "",
+        updatedAt: "刚刚",
+      },
+    ];
+  }
 
+  const protocol = protos[0];
   const result = validateDraft(protocol, sample);
   const issues = [...result.issues];
-  if (parsed.checksum?.algorithm === null || parsed.checksum?.algorithm === undefined) {
-    issues.unshift({ level: "warn", text: "模型未给出校验算法（符合约定：不猜），已用样例帧穷举判定" });
+  if (protos.length > 1) {
+    issues.unshift({ level: "info", text: `DeepSeek 生成了 ${protos.length} 个独立协议：${protos.map((p) => p.name).join("、")}` });
   }
   for (const u of parsed.unresolved ?? []) issues.push({ level: "warn", text: `待确认：${u}` });
-  return { ...result, issues, source: "remote" };
+  return { ...result, protocols: protos.length > 1 ? protos : undefined, issues, source: "remote" };
 }
 
 /** 把草稿应用到指定产品（返回可写库的协议对象） */
