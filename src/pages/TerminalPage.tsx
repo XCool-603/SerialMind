@@ -145,8 +145,33 @@ export function TerminalPage() {
   } = useStore();
 
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
-  // 默认收起快捷抽屉，让收发终端区尽可能宽敞；可随时一键展开
-  const [quickPanelOpen, setQuickPanelOpen] = useState(false);
+  const [frameQuery, setFrameQuery] = useState("");
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [histCursor, setHistCursor] = useState(-1);
+  const [sendHistory, setSendHistory] = useState<{ mode: "hex" | "text"; content: string }[]>(() => {
+    try {
+      const raw = localStorage.getItem("serialmind.sendHistory");
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.slice(0, 20) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [quickPanelOpen, setQuickPanelOpen] = useState(() => {
+    try {
+      return localStorage.getItem("serialmind.quickPanel") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleQuickPanel = (next: boolean) => {
+    setQuickPanelOpen(next);
+    try {
+      localStorage.setItem("serialmind.quickPanel", next ? "1" : "0");
+    } catch {
+      /* noop */
+    }
+  };
   const [quickTab, setQuickTab] = useState<"quick" | "proto">(() => (protocols.length > 0 ? "proto" : "quick"));
   const [selectedMsgKeys, setSelectedMsgKeys] = useState<string[]>([]);
   const [loopingProto, setLoopingProto] = useState(false);
@@ -205,10 +230,35 @@ export function TerminalPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [proto?.id]);
 
-  const shown = useMemo(
-    () => frames.filter((f) => filter === "all" || f.source === filter),
-    [frames, filter],
-  );
+  const shown = useMemo(() => {
+    const q = frameQuery.trim().toLowerCase();
+    return frames.filter((f) => {
+      if (filter !== "all" && f.source !== filter) return false;
+      if (!q) return true;
+      const hex = toHex(f.bytes).toLowerCase();
+      const ascii = bytesToString(f.bytes).toLowerCase();
+      const pName = (f.protocolName ?? "").toLowerCase();
+      return hex.includes(q) || ascii.includes(q) || pName.includes(q) || (!f.crcOk && q.includes("错"));
+    });
+  }, [frames, filter, frameQuery]);
+
+  const handleSend = () => {
+    const trimmed = sendInput.trim();
+    if (trimmed) {
+      const nextHist = [
+        { mode: sendMode, content: sendInput },
+        ...sendHistory.filter((h) => !(h.mode === sendMode && h.content === sendInput)),
+      ].slice(0, 20);
+      setSendHistory(nextHist);
+      setHistCursor(-1);
+      try {
+        localStorage.setItem("serialmind.sendHistory", JSON.stringify(nextHist));
+      } catch {
+        /* noop */
+      }
+    }
+    sendCurrent();
+  };
 
   useEffect(() => {
     if (autoScroll && streamEndRef.current) {
@@ -278,6 +328,40 @@ export function TerminalPage() {
               </option>
             ))}
           </select>
+        </div>
+
+        {/* 搜索过滤框 */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 4,
+            height: 24,
+            padding: "0 7px",
+            background: "var(--bg-app)",
+            border: "1px solid var(--line-2)",
+            borderRadius: 6,
+            width: 145,
+          }}
+        >
+          <Icon cp={IC.search} size={11} color="var(--t4)" />
+          <input
+            style={{ width: "100%", border: "none", outline: "none", background: "transparent", fontSize: 11, color: "var(--t1)" }}
+            value={frameQuery}
+            onChange={(e) => setFrameQuery(e.target.value)}
+            placeholder="过滤 HEX / 协议名"
+            title="输入十六进制、文本或协议名过滤报文"
+          />
+          {frameQuery && (
+            <button
+              className="mv-btn"
+              style={{ width: 14, height: 14 }}
+              title="清除过滤"
+              onClick={() => setFrameQuery("")}
+            >
+              <Icon cp={IC.close} size={9} color="var(--t4)" />
+            </button>
+          )}
         </div>
 
         <span className="spacer" />
@@ -469,7 +553,7 @@ export function TerminalPage() {
         <button
           className={quickPanelOpen ? "chip active" : "chip"}
           style={{ height: 20, fontSize: 10 }}
-          onClick={() => setQuickPanelOpen(!quickPanelOpen)}
+          onClick={() => toggleQuickPanel(!quickPanelOpen)}
         >
           <Icon cp={quickPanelOpen ? IC.chevronDown : IC.chevronRight} size={10} color="var(--accent)" />
           <span>快捷发送与协议报文 ({allProtoMsgs.length} 报文 / {quickSends.length} 指令)</span>
@@ -599,7 +683,8 @@ export function TerminalPage() {
                           overflow: "hidden",
                           textOverflow: "ellipsis",
                           whiteSpace: "nowrap",
-                          background: "rgba(0,0,0,0.3)",
+                          background: "var(--bg-blue)",
+                          border: "1px solid #bfdbfe",
                           padding: "2px 6px",
                           borderRadius: 3,
                         }}
@@ -686,7 +771,34 @@ export function TerminalPage() {
       )}
 
       {/* 底部发送主区域（SSCom 风格） */}
-      <div className="sendbar">
+      <div className="sendbar" style={{ position: "relative" }}>
+        {historyOpen && sendHistory.length > 0 && (
+          <>
+            <div className="menu-mask" onClick={() => setHistoryOpen(false)} />
+            <div
+              className="menu"
+              style={{ position: "absolute", left: 68, bottom: 44, minWidth: 320, maxWidth: 520, maxHeight: 220, overflowY: "auto", zIndex: 45 }}
+            >
+              <div className="menu-title">最近发送历史（输入框按 ↑ / ↓ 也可切换）</div>
+              {sendHistory.map((h, hi) => (
+                <button
+                  key={`${h.mode}-${hi}`}
+                  className="menu-item"
+                  onClick={() => {
+                    setSendMode(h.mode);
+                    setSendInput(h.content);
+                    setHistoryOpen(false);
+                  }}
+                >
+                  <span className={`quick-mode-btn ${h.mode === "hex" ? "hex" : "text"}`} style={{ height: 18, fontSize: 9, flex: "none" }}>
+                    {h.mode === "hex" ? "HEX" : "字符"}
+                  </span>
+                  <span className="ellipsis num" style={{ flex: 1, textAlign: "left" }}>{h.content}</span>
+                </button>
+              ))}
+            </div>
+          </>
+        )}
         <div className="send-input-row">
           <button
             className={`quick-mode-btn ${sendMode === "hex" ? "hex" : "text"}`}
@@ -697,18 +809,56 @@ export function TerminalPage() {
             {sendMode === "hex" ? "HEX" : "字符"}
           </button>
 
+          {sendHistory.length > 0 && (
+            <button
+              className="btn sm"
+              style={{ height: 26, fontSize: 10, padding: "0 7px", flex: "none" }}
+              onClick={() => setHistoryOpen((v) => !v)}
+              title="选择最近发送过的指令（也可以直接在输入框按 ↑ / ↓ 切换）"
+            >
+              历史 ▾
+            </button>
+          )}
+
           <input
             className="send-input"
             style={hexInvalid ? { borderColor: "var(--red)" } : undefined}
             value={sendInput}
-            onChange={(e) => setSendInput(e.target.value)}
+            onChange={(e) => {
+              setSendInput(e.target.value);
+              setHistCursor(-1);
+            }}
             onKeyDown={(e) => {
-              if (e.key === "Enter") sendCurrent();
+              if (e.key === "Enter") {
+                handleSend();
+              } else if (e.key === "ArrowUp" && sendHistory.length > 0) {
+                e.preventDefault();
+                const nextIdx = Math.min(histCursor + 1, sendHistory.length - 1);
+                const item = sendHistory[nextIdx];
+                if (item) {
+                  setHistCursor(nextIdx);
+                  setSendMode(item.mode);
+                  setSendInput(item.content);
+                }
+              } else if (e.key === "ArrowDown" && histCursor >= 0) {
+                e.preventDefault();
+                const nextIdx = histCursor - 1;
+                setHistCursor(nextIdx);
+                if (nextIdx < 0) {
+                  setSendInput("");
+                } else {
+                  const item = sendHistory[nextIdx];
+                  if (item) {
+                    setSendMode(item.mode);
+                    setSendInput(item.content);
+                  }
+                }
+              }
             }}
             placeholder={
               sendMode === "text"
-                ? "输入普通文本或 AT 指令（支持 \\r\\n），回车发送"
-                : "输入十六进制字节（如 01 03 00 00 00 02），回车发送"
+                ? "输入普通文本或 AT 指令（支持 \\r\\n），回车发送 · ↑↓ 翻历史"
+                : "输入十六进制字节（如 01 03 00 00 00 02），回车发送 · ↑↓ 翻历史"
             }
           />
 
@@ -788,10 +938,29 @@ export function TerminalPage() {
             )}
           </span>
 
+          {sendInput.trim() && (
+            <button
+              className="btn sm"
+              style={{ height: 28, padding: "0 8px", fontSize: 11 }}
+              title="把当前输入保存为一条「快捷指令」，并展开快捷抽屉"
+              onClick={() => {
+                addQuickSend({
+                  hex: sendMode === "hex",
+                  content: sendInput.trim(),
+                  note: "常用指令",
+                });
+                setQuickTab("quick");
+                toggleQuickPanel(true);
+              }}
+            >
+              + 存快捷
+            </button>
+          )}
+
           <button
             className="btn-primary"
             style={{ height: 28, padding: "0 14px", fontSize: 12, fontWeight: "bold" }}
-            onClick={sendCurrent}
+            onClick={handleSend}
           >
             发送
           </button>

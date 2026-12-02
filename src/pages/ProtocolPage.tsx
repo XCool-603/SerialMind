@@ -230,13 +230,14 @@ export function ProtocolPage() {
     setSelectedId("");
   }, [active?.id]);
 
-  // 外部（例如 RoundTripModal 一键应用算法）改了当前协议时同步回来
+  // 外部（例如 RoundTripModal 一键应用算法 或 Inspector 设为样例帧）改了当前协议时同步回来
   useEffect(() => {
     if (!active) return;
     if (active.checksum.algorithm !== algorithm) setAlgorithm(active.checksum.algorithm);
     if ((active.checksum.from ?? 0) !== checksumFrom) setChecksumFrom(active.checksum.from ?? 0);
+    if ((active.sampleFrame ?? "") !== sampleHex) setSampleHex(active.sampleFrame ?? "");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active?.checksum.algorithm, active?.checksum.from]);
+  }, [active?.checksum.algorithm, active?.checksum.from, active?.sampleFrame]);
 
   const msg = messages.find((m) => m.id === msgId) ?? messages[0];
   const fields = msg?.fields ?? [];

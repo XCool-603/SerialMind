@@ -41,8 +41,20 @@ function CurveChart({ values, label }: { values: number[]; label: string }) {
 }
 
 export function Inspector() {
-  const { frames, selectedFrameId, inspectorTab, setInspectorTab, setView } = useStore();
+  const {
+    frames,
+    selectedFrameId,
+    inspectorTab,
+    setInspectorTab,
+    setView,
+    setSendMode,
+    setSendInput,
+    protocols,
+    activeProtocolId,
+    updateProtocol,
+  } = useStore();
   const [curveField, setCurveField] = useState("");
+  const [copiedId, setCopiedId] = useState<number | null>(null);
 
   const frame = useMemo(
     () => frames.find((f) => f.id === selectedFrameId) ?? frames[frames.length - 1],
@@ -117,6 +129,42 @@ export function Inspector() {
                   {frame.bytes.length} 字节 · {frame.dir === "rx" ? "接收" : "发送"}
                   {frame.protocolName ? ` · 所属协议: ${frame.protocolName}` : ""}
                   {frame.banner ? ` · ${frame.banner}` : ""}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                  <button
+                    className="mini-btn"
+                    title="复制这帧的十六进制字符串"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(toHex(frame.bytes));
+                      setCopiedId(frame.id);
+                      setTimeout(() => setCopiedId((c) => (c === frame.id ? null : c)), 1400);
+                    }}
+                  >
+                    {copiedId === frame.id ? "✓ 已复制 HEX" : "复制 HEX"}
+                  </button>
+                  <button
+                    className="mini-btn"
+                    title="把这一帧填入底部发送框，方便修改某几个字节后重发"
+                    onClick={() => {
+                      setSendMode("hex");
+                      setSendInput(toHex(frame.bytes));
+                    }}
+                  >
+                    填入发送框
+                  </button>
+                  {protocols.length > 0 && (
+                    <button
+                      className="mini-btn"
+                      title="把这一帧设为当前协议的「样例帧」并跳去协议页自动逐字节验证/识别校验算法"
+                      onClick={() => {
+                        const targetId = activeProtocolId || protocols[0].id;
+                        updateProtocol(targetId, { sampleFrame: toHex(frame.bytes) });
+                        setView("protocol");
+                      }}
+                    >
+                      用作样例校验
+                    </button>
+                  )}
                 </div>
               </div>
 

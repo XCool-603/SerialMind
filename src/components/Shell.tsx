@@ -126,6 +126,16 @@ export function TopBar() {
           <option value="__mock__">模拟设备 (回环测试)</option>
         </select>
 
+        <button
+          className="icon-btn"
+          style={{ width: 26, height: 26, border: "1px solid var(--line-2)", background: "var(--bg-panel-2)", borderRadius: 4 }}
+          onClick={() => void refreshPorts()}
+          disabled={connection.connected}
+          title={connection.connected ? "断开串口后可刷新端口列表" : "刷新可用串口列表 (插拔 USB 转串口后点此)"}
+        >
+          <Icon cp={IC.refresh} size={12} color="var(--t2)" />
+        </button>
+
         <select
           className="cell-select"
           style={{ height: 26, fontSize: 11, background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 4, padding: "0 6px", width: 82 }}
