@@ -160,7 +160,9 @@ export function HelpModal({ onClose }: { onClose: () => void }) {
             <div style={CARD_STYLE}>
               <div style={TITLE_STYLE}>日常调试顺手技巧（SSCom 增强）</div>
               <div style={TEXT_STYLE}>
-                • <b>发送历史回溯</b>：在底部发送框按键盘 <code style={CODE_STYLE}>↑ / ↓</code> 可切换最近发送过的 20 条指令/报文，也可点 <code style={CODE_STYLE}>历史 ▾</code> 鼠标选取。
+                • <b>收 / 发两大分类</b>：协议可标记为 <code style={CODE_STYLE}>发 · 主动下发</code>（侧栏筛选 + 快捷下发列表优先展示）或 <code style={CODE_STYLE}>收 · 接收解析</code>（终端收包自动优先匹配解释含义）；AI 导入多协议说明书时也会按流向自动分类。
+                <br />• <b>终端先看用途，点开看详情</b>：终端行默认只展示 <code style={CODE_STYLE}>[协议·报文名] 核心字段=值</code> 的一句话语义摘要，快速掌握「这一帧是干嘛的」；点击任意一帧即可原地展开完整 HEX、ASCII 与全部字段逐项明细。
+                <br />• <b>发送历史回溯</b>：在底部发送框按键盘 <code style={CODE_STYLE}>↑ / ↓</code> 可切换最近发送过的 20 条指令/报文，也可点 <code style={CODE_STYLE}>历史 ▾</code> 鼠标选取。
                 <br />• <b>一键存为快捷指令</b>：输入框有内容时右侧会出现 <code style={CODE_STYLE}>+ 存快捷</code>，点一下即收入下方抽屉，支持勾选多条定时间隔轮询。
                 <br />• <b>日志过滤</b>：工具栏搜索框支持按 HEX 字节、ASCII 文本、所属协议名或「错」（筛选校验失败帧）实时过滤。
                 <br />• <b>收发中直接添加协议</b>：不用离开终端页！点工具栏解析框旁的 <code style={CODE_STYLE}>+ 协议</code>，或在右侧选中一帧报文后点 <code style={CODE_STYLE}>+ 以此帧建协议</code>，即可直接新建协议并立即启用解析。

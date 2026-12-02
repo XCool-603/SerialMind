@@ -59,11 +59,14 @@ export interface PdlMessage {
 }
 
 export type FramingMode = "silence-gap" | "fixed" | "delimiter" | "length-field" | "script";
+export type ProtocolDirection = "tx" | "rx" | "both";
 
 export interface PdlProtocol {
   id: string;
   name: string;
   version: string;
+  /** 收发分类：发(下发控制) / 收(终端接收解析) / 收发通用 */
+  direction?: ProtocolDirection;
   /** 所属产品（持久化用，可为空） */
   productId?: string;
   /** 所属子产品（一个子产品可以有多个协议） */

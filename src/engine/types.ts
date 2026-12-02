@@ -96,6 +96,7 @@ export interface Frame {
   matched?: boolean;
   protocolName?: string;
   protocolId?: string;
+  messageName?: string;
 }
 
 /** 纯界面配置：报文字段值与增量规则 */

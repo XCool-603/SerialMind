@@ -142,7 +142,7 @@ interface State {
   runningSuiteName: string;
 
   selectedFrameId: number | null;
-  filter: "all" | Source;
+  filter: "all" | "rx" | "tx";
   viewMode: ViewMode;
   activeView: ViewKey;
   inspectorTab: "fields" | "curve" | "rules";
@@ -241,7 +241,7 @@ interface State {
   toggleSidebar: () => void;
   inspectorOpen: boolean;
   toggleInspector: () => void;
-  setFilter: (f: "all" | Source) => void;
+  setFilter: (f: "all" | "rx" | "tx") => void;
   setViewMode: (m: ViewMode) => void;
   setInspectorTab: (t: "fields" | "curve" | "rules") => void;
   selectFrame: (id: number) => void;
@@ -631,11 +631,19 @@ export const useStore = create<State>((set, get) => {
         splitter = new FrameSplitter(() => host.getProtocol());
         const emit = (frame: number[], warn?: string) => {
           const allProtocols = get().protocols;
-          let activeProto = allProtocols.find((p) => p.id === get().activeProtocolId) ?? allProtocols[0] ?? host.getProtocol();
+          const activeRaw = get().activeProtocolId === "";
+          const rxFirst = [
+            ...allProtocols.filter((p) => p.direction !== "tx"),
+            ...allProtocols.filter((p) => p.direction === "tx"),
+          ];
+          let activeProto =
+            (!activeRaw ? allProtocols.find((p) => p.id === get().activeProtocolId) : undefined) ??
+            rxFirst[0] ??
+            host.getProtocol();
           let d = decodeFrame(activeProto, frame);
 
-          if ((!d.matched || !d.crcOk) && allProtocols.length > 1) {
-            for (const op of allProtocols) {
+          if ((!d.matched || !d.crcOk) && rxFirst.length > 0) {
+            for (const op of rxFirst) {
               if (op.id === activeProto.id) continue;
               const probe = decodeFrame(op, frame);
               if (probe.matched && probe.crcOk) {
@@ -646,18 +654,21 @@ export const useStore = create<State>((set, get) => {
             }
           }
 
+          // 若明确处于原始透传且没有任何协议匹配，保持 raw
+          const isMatched = activeRaw && !d.matched ? false : d.matched;
           get().pushFrame({
             dir: "rx",
             source: "device",
             bytes: frame,
             crcOk: d.crcOk,
-            matched: d.matched,
-            fields: d.fields,
+            matched: isMatched,
+            fields: isMatched ? d.fields : [],
             crcExpected: d.crcExpected,
             crcActual: d.crcActual,
-            banner: warn ?? d.matchError ?? (!d.lengthOk ? `长度不符：${d.lengthError}` : undefined),
-            protocolName: activeProto?.name,
-            protocolId: activeProto?.id,
+            banner: warn ?? (isMatched ? (!d.lengthOk ? `长度不符：${d.lengthError}` : undefined) : d.matchError),
+            protocolName: isMatched ? activeProto?.name : activeRaw ? undefined : activeProto?.name,
+            protocolId: isMatched ? activeProto?.id : activeRaw ? "raw" : activeProto?.id,
+            messageName: isMatched ? d.msg?.name : undefined,
           });
         };
         const onBytes = (bytes: number[]) => {
@@ -762,10 +773,14 @@ export const useStore = create<State>((set, get) => {
 
     sendBytes: async (bytes, source = "manual") => {
       const allProtocols = get().protocols;
-      let proto = allProtocols.find((p) => p.id === get().activeProtocolId) ?? allProtocols[0] ?? host.getProtocol();
+      const txFirst = [
+        ...allProtocols.filter((p) => p.direction !== "rx"),
+        ...allProtocols.filter((p) => p.direction === "rx"),
+      ];
+      let proto = allProtocols.find((p) => p.id === get().activeProtocolId) ?? txFirst[0] ?? host.getProtocol();
       let d = decodeFrame(proto, bytes);
-      if ((!d.matched || !d.crcOk) && allProtocols.length > 1) {
-        for (const op of allProtocols) {
+      if ((!d.matched || !d.crcOk) && txFirst.length > 1) {
+        for (const op of txFirst) {
           if (op.id === proto.id) continue;
           const probe = decodeFrame(op, bytes);
           if (probe.matched && probe.crcOk) {
@@ -787,6 +802,7 @@ export const useStore = create<State>((set, get) => {
         banner: d.matchError ?? (!d.lengthOk ? `长度不符：${d.lengthError}` : undefined),
         protocolName: proto?.name,
         protocolId: proto?.id,
+        messageName: d.matched ? d.msg?.name : undefined,
       });
       const m = await import("./serial");
       if (!m.isOpen()) return;

@@ -377,6 +377,7 @@ export function Sidebar() {
   } = useStore();
 
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [protoDirFilter, setProtoDirFilter] = useState<"all" | "tx" | "rx">("all");
   const [ctx, setCtx] = useState<Ctx>(null);
   const [dragItem, setDragItem] = useState<{ kind: string; id: string } | null>(null);
   const [overId, setOverId] = useState<string | null>(null);
@@ -487,6 +488,27 @@ export function Sidebar() {
 
         {!isCollapsed("protocols") && (
           <div className="tree-children">
+            {protocols.length > 0 && (
+              <div style={{ display: "flex", gap: 4, padding: "2px 12px 6px 26px" }}>
+                {(
+                  [
+                    ["all", "全部"],
+                    ["tx", "发"],
+                    ["rx", "收"],
+                  ] as const
+                ).map(([k, lbl]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className={protoDirFilter === k ? "chip active" : "chip"}
+                    style={{ height: 18, fontSize: 9, padding: "0 7px" }}
+                    onClick={() => setProtoDirFilter(k)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            )}
             {protocols.length === 0 && (
               <div
                 className="tree-empty"
@@ -495,7 +517,27 @@ export function Sidebar() {
                 + 点此添加通信协议
               </div>
             )}
-            {protocols.map((pr) => (
+            {protocols
+              .filter((pr) =>
+                protoDirFilter === "all"
+                  ? true
+                  : protoDirFilter === "tx"
+                    ? pr.direction !== "rx"
+                    : pr.direction === "rx" || pr.direction === "both" || !pr.direction,
+              )
+              .map((pr) => {
+                const dirTag =
+                  pr.direction === "tx"
+                    ? { txt: "发", color: "var(--accent)", bg: "var(--bg-blue)", border: "#bfdbfe" }
+                    : pr.direction === "rx"
+                      ? { txt: "收", color: "var(--green)", bg: "var(--bg-green)", border: "#bbf7d0" }
+                      : { txt: "收发", color: "var(--t3)", bg: "var(--bg-panel-3)", border: "var(--line-2)" };
+                const dirMenu = [
+                  { label: "设为「发」(下发协议)", onClick: () => useStore.getState().updateProtocol(pr.id, { direction: "tx" }) },
+                  { label: "设为「收」(终端接收解析)", onClick: () => useStore.getState().updateProtocol(pr.id, { direction: "rx" }) },
+                  { label: "设为「收发通用」", onClick: () => useStore.getState().updateProtocol(pr.id, { direction: "both" }) },
+                ];
+                return (
               <div
                 key={pr.id}
                 className={`tree-item indent-1${pr.id === activeProtocolId && activeView === "protocol" ? " active" : ""}${dropCls(pr.id)}`}
@@ -507,6 +549,7 @@ export function Sidebar() {
                 onContextMenu={(e) =>
                   openCtx(e, [
                     { label: "在终端发送", onClick: () => { setActiveProtocol(pr.id); void useStore.getState().sendProtocol(pr.id); } },
+                    ...dirMenu,
                     { label: "重命名协议", onClick: () => void import("../lib/actions").then((m) => m.renameProtocol(pr.id, pr.name)) },
                     { label: "复制协议", onClick: () => { setActiveProtocol(pr.id); useStore.getState().duplicateProtocol(); } },
                     { label: "上移", onClick: () => shift("protocol", pr.id, -1) },
@@ -516,22 +559,31 @@ export function Sidebar() {
                 }
               >
                 <Icon cp={IC.protocolDoc} size={12} color={pr.id === activeProtocolId && activeView === "protocol" ? "var(--accent)" : "var(--t4)"} />
+                <span
+                  className="tag-mini"
+                  style={{ fontSize: 9, color: dirTag.color, background: dirTag.bg, borderColor: dirTag.border, padding: "0 4px", height: 15, flex: "none" }}
+                >
+                  {dirTag.txt}
+                </span>
                 <span className="label">{pr.name}</span>
                 <span className="tag-mini">{pr.messages[0]?.fields.length ?? 0} 字段</span>
                 <span className="spacer" />
-                <button
-                  className="tree-add tree-send"
-                  title="直接在终端发送此协议数据帧"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setActiveProtocol(pr.id);
-                    void useStore.getState().sendProtocol(pr.id);
-                  }}
-                >
-                  <Icon cp={IC.arrowLeft} size={11} color="var(--green)" />
-                </button>
+                {pr.direction !== "rx" && (
+                  <button
+                    className="tree-add tree-send"
+                    title="直接在终端发送此协议数据帧"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setActiveProtocol(pr.id);
+                      void useStore.getState().sendProtocol(pr.id);
+                    }}
+                  >
+                    <Icon cp={IC.arrowLeft} size={11} color="var(--green)" />
+                  </button>
+                )}
                 {actionBtn([
                   { label: "在终端发送", onClick: () => { setActiveProtocol(pr.id); void useStore.getState().sendProtocol(pr.id); } },
+                  ...dirMenu,
                   { label: "重命名协议", onClick: () => void import("../lib/actions").then((m) => m.renameProtocol(pr.id, pr.name)) },
                   { label: "复制协议", onClick: () => { setActiveProtocol(pr.id); useStore.getState().duplicateProtocol(); } },
                   { label: "上移", onClick: () => shift("protocol", pr.id, -1) },
@@ -539,7 +591,8 @@ export function Sidebar() {
                   { label: "删除协议", danger: true, onClick: () => void import("../lib/actions").then((m) => m.deleteProtocol(pr.id, pr.name)) },
                 ])}
               </div>
-            ))}
+                );
+              })}
           </div>
         )}
 

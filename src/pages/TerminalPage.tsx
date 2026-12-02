@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore, type Frame, type Source } from "../engine/store";
 import { toHex, asciiView, bytesToString, parseHex, stringToBytes } from "../engine/bytes";
 import { Icon, IC } from "../components/Icon";
-import { PROTOCOL_TEMPLATES, type PdlField, type PdlMessage, type PdlProtocol } from "../engine/pdl";
+import { PROTOCOL_TEMPLATES, type PdlField, type PdlMessage, type PdlProtocol, type ProtocolDirection } from "../engine/pdl";
 import { autoSplitHexFields, detectChecksum, encodeMessage } from "../engine/codec";
 import { download, stampName } from "../lib/download";
 import { ALGORITHM_GROUPS, ALGORITHM_META, type ChecksumAlgorithm } from "../engine/crc";
@@ -17,64 +17,148 @@ const SOURCE_LABEL: Record<Source, string> = {
   ai: "AI",
 };
 
-const FILTERS: { key: "all" | Source; label: string; icon?: string; color?: string }[] = [
+const FILTERS: { key: "all" | "rx" | "tx"; label: string }[] = [
   { key: "all", label: "全部" },
-  { key: "manual", label: "手动", icon: IC.manual },
-  { key: "case", label: "用例", icon: IC.useCase },
-  { key: "period", label: "定时", icon: IC.refresh },
-  { key: "ai", label: "AI", icon: IC.ai, color: "var(--purple)" },
+  { key: "rx", label: "收 (RX)" },
+  { key: "tx", label: "发 (TX)" },
 ];
 
 function DirCell({ dir }: { dir: "rx" | "tx" }) {
   return (
     <div className={`dir-cell ${dir}`}>
       <Icon cp={dir === "rx" ? IC.arrowRight : IC.arrowLeft} size={12} />
-      <span>{dir === "rx" ? "RX" : "TX"}</span>
+      <span>{dir === "rx" ? "收 RX" : "发 TX"}</span>
     </div>
   );
 }
 
-function FieldPairs({ frame, proto }: { frame: Frame; proto?: PdlProtocol }) {
-  const currentProtoName = frame.protocolName || proto?.name || "未指定协议";
-  const pairs: { k: string; v: string; ok?: boolean }[] = [
-    { k: "所属协议", v: currentProtoName, ok: true },
-  ];
-  for (const f of frame.fields ?? []) {
-    if (f.field.type === "crc") continue;
-    pairs.push({ k: f.field.name, v: `=${f.display}`, ok: f.ok ? undefined : false });
-  }
-  if (frame.matched === false) {
-    pairs.length = 0;
-    pairs.push({ k: "提示", v: frame.banner ?? "未匹配到预设协议，按原始数据解析", ok: false });
-    return (
-      <div className="field-list">
-        {pairs.map((p, i) => (
-          <span className="field-pair" key={i}>
-            <span className="k">{p.k}</span>
-            <span className="v">{p.v}</span>
-          </span>
-        ))}
-      </div>
+/** 一句话摘要：在终端里直接看出这一帧“是干嘛的”，不展示冗长明细 */
+function summarizeFrame(f: Frame, proto?: PdlProtocol): { title: string; meaning: string } {
+  if (f.matched !== false && f.fields && f.fields.length > 0) {
+    const pName = f.protocolName || proto?.name || "";
+    const mName = f.messageName || "";
+    const title =
+      mName && pName && mName !== pName
+        ? `${pName} · ${mName}`
+        : mName || pName || "已解析报文";
+
+    const keyFields = f.fields.filter(
+      (d) =>
+        d.field.type !== "crc" &&
+        !d.field.hex &&
+        !d.field.auto &&
+        !d.field.valueExpr &&
+        !/^(head|header|headinv|len|leninv|lencomp|帧头|头反码|长度|长度反码)$/i.test(d.field.name),
     );
+
+    const pairs = (keyFields.length > 0 ? keyFields : f.fields.filter((d) => d.field.type !== "crc"))
+      .slice(0, 4)
+      .map((d) => `${d.field.name}=${d.display}`);
+    const extra = keyFields.length > 4 ? ` 等${keyFields.length}项` : "";
+    const meaning = pairs.length > 0 ? `${pairs.join(" · ")}${extra}` : mName || `${f.bytes.length} 字节固定帧`;
+    return { title, meaning };
   }
-  const hasCrc = (frame.fields ?? []).some((f) => f.field.type === "crc");
-  if (hasCrc) {
-    pairs.push({
-      k: proto?.checksum.algorithm ?? "校验",
-      v: frame.crcOk ? "校验通过" : `校验失败（期望 ${frame.crcExpected}，实际 ${frame.crcActual}）`,
-      ok: frame.crcOk,
-    });
+
+  const isPrintableAscii =
+    f.bytes.length > 0 &&
+    f.bytes.every((b) => b === 10 || b === 13 || b === 9 || (b >= 32 && b <= 126));
+  if (isPrintableAscii) {
+    return { title: "文本", meaning: bytesToString(f.bytes).trim() || "(空白)" };
   }
-  if (frame.banner) pairs.push({ k: "提示", v: frame.banner, ok: false });
-  if (!pairs.length) pairs.push({ k: "原始", v: `${frame.bytes.length} 字节` });
+  return {
+    title: f.protocolId === "raw" ? "原始透传" : "未匹配协议",
+    meaning: `${f.bytes.length}B: ${toHex(f.bytes.slice(0, 8))}${f.bytes.length > 8 ? " …" : ""}`,
+  };
+}
+
+/** 点开后的完整详情卡片（控制台流式与报文表共用） */
+function FrameDetailCard({
+  frame,
+  proto,
+  onFillSend,
+  onQuickProto,
+}: {
+  frame: Frame;
+  proto?: PdlProtocol;
+  onFillSend: (hex: string) => void;
+  onQuickProto: (hex: string, dir: "rx" | "tx") => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const fullHex = toHex(frame.bytes);
+  const ascii = asciiView(frame.bytes);
+  const fields = frame.fields ?? [];
+  const hasCrc = fields.some((x) => x.field.type === "crc");
+
   return (
-    <div className="field-list">
-      {pairs.map((p, i) => (
-        <span className="field-pair" key={i}>
-          <span className="k">{p.k}</span>
-          <span className={p.ok ? "ok" : "v"}>{p.v}</span>
+    <div className={`stream-detail ${frame.dir}`} onClick={(e) => e.stopPropagation()}>
+      <div className="stream-detail-head">
+        <span className="pill" style={{ height: 18 }}>
+          {frame.dir === "rx" ? "收 RX" : "发 TX"} · #{frame.no}
         </span>
-      ))}
+        <span style={{ color: "var(--t3)" }}>{frame.time}</span>
+        <span className="tag-mini">来源：{SOURCE_LABEL[frame.source]}</span>
+        <span style={{ color: "var(--accent)", fontWeight: 600 }}>
+          {frame.protocolId === "raw"
+            ? "原始透传"
+            : [frame.protocolName || proto?.name, frame.messageName].filter(Boolean).join(" · ") || "—"}
+        </span>
+        {frame.matched !== false && hasCrc && (
+          <span className={frame.crcOk ? "pill green" : "pill red"} style={{ height: 18 }}>
+            {frame.crcOk ? "校验通过" : `校验失败（期望 ${frame.crcExpected}，实际 ${frame.crcActual}）`}
+          </span>
+        )}
+        {frame.matched === false && frame.banner && (
+          <span className="pill amber" style={{ height: 18 }}>
+            {frame.banner}
+          </span>
+        )}
+        <span className="spacer" />
+        <button
+          type="button"
+          className="mini-btn"
+          onClick={() => {
+            void navigator.clipboard?.writeText(fullHex);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1200);
+          }}
+        >
+          {copied ? "✓ 已复制" : "复制 HEX"}
+        </button>
+        <button type="button" className="mini-btn" onClick={() => onFillSend(fullHex)}>
+          填入发送框
+        </button>
+        <button
+          type="button"
+          className="mini-btn"
+          style={{ color: "var(--accent)", borderColor: "#bfdbfe", background: "var(--bg-blue)" }}
+          onClick={() => onQuickProto(fullHex, frame.dir)}
+        >
+          + 以此帧建协议
+        </button>
+      </div>
+
+      <div className="stream-detail-hex">
+        <span style={{ color: "var(--t4)", marginRight: 6 }}>HEX ({frame.bytes.length}B):</span>
+        {fullHex}
+        {ascii && (
+          <span style={{ color: "var(--t3)", marginLeft: 12 }}>
+            ASCII: {ascii}
+          </span>
+        )}
+      </div>
+
+      {frame.matched !== false && fields.length > 0 && (
+        <div className="stream-detail-grid">
+          {fields.map((d, i) => (
+            <div key={`${d.field.id}-${i}`} className={`stream-detail-item${d.ok ? "" : " bad"}`}>
+              <span className="k">{d.field.name}</span>
+              <span className="raw">[{toHex(d.raw)}]</span>
+              <span className="v">{d.display}</span>
+              {!d.ok && d.error && <span style={{ color: "var(--red)", fontSize: 10 }}>{d.error}</span>}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -202,6 +286,8 @@ export function TerminalPage() {
   const [qpHex, setQpHex] = useState("");
   const [qpSplit, setQpSplit] = useState("");
   const [qpPrefix, setQpPrefix] = useState("");
+  const [qpDir, setQpDir] = useState<ProtocolDirection>("tx");
+  const [showAllProtoDirs, setShowAllProtoDirs] = useState(false);
   const [sendHistory, setSendHistory] = useState<{ mode: "hex" | "text"; content: string }[]>(() => {
     try {
       const raw = localStorage.getItem("serialmind.sendHistory");
@@ -231,16 +317,17 @@ export function TerminalPage() {
   const [loopingProto, setLoopingProto] = useState(false);
   const [currentLoopProtoIdx, setCurrentLoopProtoIdx] = useState(0);
 
-  // 展平全部协议的所有报文，避免只能发 messages[0]
+  // 展平协议报文：快捷发送抽屉默认只显示「发」与「收发通用」协议，纯「收」协议不混入发送列表
   const allProtoMsgs = useMemo(() => {
     const list: { key: string; proto: PdlProtocol; msg: PdlMessage }[] = [];
     for (const p of protocols) {
+      if (!showAllProtoDirs && p.direction === "rx") continue;
       for (const m of p.messages) {
         list.push({ key: `${p.id}::${m.id}`, proto: p, msg: m });
       }
     }
     return list;
-  }, [protocols]);
+  }, [protocols, showAllProtoDirs]);
 
   useEffect(() => {
     if (allProtoMsgs.length > 0 && selectedMsgKeys.length === 0) {
@@ -287,14 +374,18 @@ export function TerminalPage() {
   const shown = useMemo(() => {
     const q = frameQuery.trim().toLowerCase();
     return frames.filter((f) => {
-      if (filter !== "all" && f.source !== filter) return false;
+      if (filter !== "all" && f.dir !== filter) return false;
       if (!q) return true;
       const hex = toHex(f.bytes).toLowerCase();
       const ascii = bytesToString(f.bytes).toLowerCase();
-      const pName = (f.protocolName ?? "").toLowerCase();
-      return hex.includes(q) || ascii.includes(q) || pName.includes(q) || (!f.crcOk && q.includes("错"));
+      const pName = `${f.protocolName ?? ""} ${f.messageName ?? ""}`.toLowerCase();
+      const sum = summarizeFrame(f).meaning.toLowerCase();
+      return hex.includes(q) || ascii.includes(q) || pName.includes(q) || sum.includes(q) || (!f.crcOk && q.includes("错"));
     });
   }, [frames, filter, frameQuery]);
+
+  const rxFrameCount = useMemo(() => frames.filter((f) => f.dir === "rx").length, [frames]);
+  const txFrameCount = useMemo(() => frames.filter((f) => f.dir === "tx").length, [frames]);
 
   const handleSend = () => {
     const trimmed = sendInput.trim();
@@ -314,7 +405,7 @@ export function TerminalPage() {
     sendCurrent();
   };
 
-  const openQuickProto = (seedHex?: string) => {
+  const openQuickProto = (seedHex?: string, seedDir?: "rx" | "tx") => {
     const pickedFrame = selectedFrameId ? frames.find((f) => f.id === selectedFrameId) : undefined;
     const latestFrame = frames[frames.length - 1];
     const sendHex = sendMode === "hex" && parseHex(sendInput).length > 0 ? toHex(parseHex(sendInput)) : "";
@@ -326,19 +417,26 @@ export function TerminalPage() {
           : sendHex || (latestFrame ? toHex(latestFrame.bytes) : "");
     const autoBytes = parseHex(autoHex);
     const autoSplit = autoBytes.length ? autoSplitHexFields(autoBytes) : null;
+    const inferredDir: ProtocolDirection =
+      seedDir ?? (pickedFrame ? pickedFrame.dir : sendHex ? "tx" : latestFrame?.dir ?? "tx");
     setQpName(`协议${protocols.length + 1}`);
     setQpHex(autoHex);
     setQpMode(autoHex ? "fromHex" : "template");
     setQpTpl("plc");
     setQpSplit("");
     setQpPrefix(autoSplit?.prefix ?? "");
+    setQpDir(inferredDir);
     setQuickProtoOpen(true);
   };
 
   useEffect(() => {
     const onQuick = (ev: Event) => {
-      const ce = ev as CustomEvent<string | undefined>;
-      openQuickProto(ce.detail);
+      const ce = ev as CustomEvent<string | { hex: string; dir?: "rx" | "tx" } | undefined>;
+      if (typeof ce.detail === "string" || ce.detail === undefined) {
+        openQuickProto(ce.detail);
+      } else {
+        openQuickProto(ce.detail.hex, ce.detail.dir);
+      }
     };
     window.addEventListener("serialmind:quick-proto", onQuick);
     return () => window.removeEventListener("serialmind:quick-proto", onQuick);
@@ -349,6 +447,7 @@ export function TerminalPage() {
     const name = qpName.trim() || `协议${protocols.length + 1}`;
     if (qpMode === "template") {
       const id = createProtocol(name, qpTpl);
+      updateProtocol(id, { direction: qpDir });
       setActiveProtocol(id);
       setQuickProtoOpen(false);
       if (goToEditor) setView("protocol");
@@ -357,6 +456,7 @@ export function TerminalPage() {
     const bytes = parseHex(qpHex);
     if (!bytes.length) {
       const id = createProtocol(name, "blank");
+      updateProtocol(id, { direction: qpDir });
       setActiveProtocol(id);
       setQuickProtoOpen(false);
       if (goToEditor) setView("protocol");
@@ -413,6 +513,7 @@ export function TerminalPage() {
           })()
         : undefined;
     updateProtocol(id, {
+      direction: qpDir,
       messages: [msg],
       sampleFrame: toHex(bytes),
       framing: {
@@ -435,7 +536,7 @@ export function TerminalPage() {
     }
   }, [shown.length, autoScroll, termViewMode]);
 
-  const isExpanded = (f: Frame) => expanded.has(f.id) || f.id === selectedFrameId;
+  const isExpanded = (f: Frame) => expanded.has(f.id);
 
   const toggleExpand = (id: number) =>
     setExpanded((prev) => {
@@ -445,7 +546,7 @@ export function TerminalPage() {
       return next;
     });
 
-  const hexText = (f: Frame) => (viewMode === "ascii" ? asciiView(f.bytes) : toHex(f.bytes));
+  const protoById = (id?: string) => (id ? protocols.find((p) => p.id === id) : undefined) ?? proto;
 
   const sendLen = useMemo(() => {
     if (!sendInput) return 0;
@@ -466,16 +567,26 @@ export function TerminalPage() {
     <div className="term">
       {/* 顶栏工具栏 */}
       <div className="term-toolbar">
-        {FILTERS.map((f) => (
-          <button
-            key={f.key}
-            className={filter === f.key ? "chip active" : "chip"}
-            onClick={() => setFilter(f.key)}
-          >
-            {f.icon && <Icon cp={f.icon} size={12} color={f.color ?? (filter === f.key ? "var(--t1)" : "var(--t2)")} />}
-            <span>{f.label}</span>
-          </button>
-        ))}
+        {FILTERS.map((f) => {
+          const count = f.key === "all" ? frames.length : f.key === "rx" ? rxFrameCount : txFrameCount;
+          return (
+            <button
+              key={f.key}
+              className={filter === f.key ? "chip active" : "chip"}
+              onClick={() => setFilter(f.key)}
+            >
+              {f.key !== "all" && (
+                <Icon
+                  cp={f.key === "rx" ? IC.arrowRight : IC.arrowLeft}
+                  size={12}
+                  color={f.key === "rx" ? "var(--green)" : "var(--accent)"}
+                />
+              )}
+              <span>{f.label}</span>
+              <span style={{ fontSize: 10, opacity: 0.72 }}>{count}</span>
+            </button>
+          );
+        })}
 
         {/* 解析协议选择：支持切回「原始透传」 + 直接添加协议 */}
         <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 8px", background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", borderRadius: 6 }}>
@@ -631,28 +742,51 @@ export function TerminalPage() {
             </div>
           )}
           {shown.map((f) => {
-            const showProtoBadge = f.protocolId && f.protocolId !== "raw" && f.protocolName && f.matched !== false;
+            const p = protoById(f.protocolId);
+            const { title, meaning } = summarizeFrame(f, p);
+            const open = isExpanded(f);
+            const showProtoBadge = f.protocolId && f.protocolId !== "raw" && f.matched !== false;
             return (
-              <div
-                key={f.id}
-                className={`stream-line ${f.dir}${f.id === selectedFrameId ? " selected" : ""}`}
-                onClick={() => selectFrame(f.id)}
-              >
-                {showTimestamp && <span className="stream-time">[{f.time}]</span>}
-                <span className={`stream-badge ${f.dir}`}>{f.dir === "rx" ? "RX" : "TX"}</span>
-                {showProtoBadge && (
-                  <span style={{ fontSize: 10, color: "var(--accent)", padding: "0 5px", background: "rgba(88,166,255,0.12)", borderRadius: 3, fontWeight: 500 }}>
-                    {f.protocolName}
+              <div key={f.id}>
+                <div
+                  className={`stream-line ${f.dir}${f.id === selectedFrameId ? " selected" : ""}${open ? " expanded" : ""}`}
+                  onClick={() => {
+                    selectFrame(f.id);
+                    toggleExpand(f.id);
+                  }}
+                >
+                  {showTimestamp && <span className="stream-time">[{f.time}]</span>}
+                  <span className={`stream-badge ${f.dir}`}>{f.dir === "rx" ? "收 RX" : "发 TX"}</span>
+                  <span
+                    style={
+                      showProtoBadge
+                        ? { fontSize: 10, color: "var(--accent)", padding: "1px 6px", background: "rgba(37,99,235,0.1)", borderRadius: 4, fontWeight: 600, flexShrink: 0 }
+                        : { fontSize: 10, color: "var(--t3)", padding: "1px 5px", background: "var(--bg-muted)", borderRadius: 4, flexShrink: 0 }
+                    }
+                  >
+                    {title}
                   </span>
-                )}
-                {!f.crcOk && f.matched !== false && (
-                  <span style={{ fontSize: 9, color: "var(--red)", padding: "0 4px", background: "rgba(239,68,68,0.15)", borderRadius: 3 }}>
-                    校验失败
+                  {!f.crcOk && f.matched !== false && (
+                    <span style={{ fontSize: 10, color: "var(--red)", padding: "1px 5px", background: "rgba(239,68,68,0.12)", borderRadius: 4, flexShrink: 0 }}>
+                      校验失败
+                    </span>
+                  )}
+                  <span className="stream-summary">
+                    {viewMode === "ascii" && f.matched === false ? bytesToString(f.bytes) : meaning}
                   </span>
+                  <span className="stream-hint">{open ? "收起 ▴" : "详情 ▾"}</span>
+                </div>
+                {open && (
+                  <FrameDetailCard
+                    frame={f}
+                    proto={p}
+                    onFillSend={(hex) => {
+                      setSendMode("hex");
+                      setSendInput(hex);
+                    }}
+                    onQuickProto={(hex, dir) => openQuickProto(hex, dir)}
+                  />
                 )}
-                <span className="stream-text">
-                  {viewMode === "ascii" ? bytesToString(f.bytes) : toHex(f.bytes)}
-                </span>
               </div>
             );
           })}
@@ -664,9 +798,9 @@ export function TerminalPage() {
             <span className="c-time">时间</span>
             <span className="c-dir">方向</span>
             <span className="c-no">帧号</span>
-            <span style={{ width: 110, fontSize: 11, color: "var(--t3)", padding: "0 6px" }}>所属协议</span>
+            <span style={{ width: 130, fontSize: 11, color: "var(--t3)", padding: "0 6px" }}>协议 / 报文</span>
             <span className="c-src">来源</span>
-            <span className="c-hex">报文</span>
+            <span className="c-hex">用途摘要（点击展开详情）</span>
             <span className="c-len">长度</span>
           </div>
 
@@ -677,38 +811,49 @@ export function TerminalPage() {
                 <div className="empty-title">还没有任何报文</div>
               </div>
             )}
-            {shown.map((f) => (
-              <div key={f.id}>
-                <div
-                  className={`msg-row${f.id === selectedFrameId ? " selected" : ""}${!f.crcOk && f.matched !== false ? " error" : ""}`}
-                  onClick={() => {
-                    selectFrame(f.id);
-                    toggleExpand(f.id);
-                  }}
-                >
-                  <span className="c-time">{f.time}</span>
-                  <span className="c-dir">
-                    <DirCell dir={f.dir} />
-                  </span>
-                  <span className="c-no">#{f.no}</span>
-                  <span style={{ width: 110, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: f.protocolId === "raw" ? "var(--t4)" : "var(--accent)", fontSize: 11, padding: "0 6px", fontWeight: 500 }}>
-                    {f.protocolId === "raw" ? "原始" : f.protocolName || proto?.name || "—"}
-                  </span>
-                  <span className="c-src">{SOURCE_LABEL[f.source]}</span>
-                  <span className="c-hex hex-cell">{hexText(f)}</span>
-                  <span className="c-len">{f.bytes.length}B</span>
-                </div>
-                {f.fields && f.fields.length > 0 && isExpanded(f) && (
-                  <div className="field-row">
-                    <span className="indent" />
-                    <span className="branch">
-                      <Icon cp={IC.branch} size={13} color="var(--line-2)" />
+            {shown.map((f) => {
+              const p = protoById(f.protocolId);
+              const { title, meaning } = summarizeFrame(f, p);
+              const open = isExpanded(f);
+              return (
+                <div key={f.id}>
+                  <div
+                    className={`msg-row${f.id === selectedFrameId ? " selected" : ""}${!f.crcOk && f.matched !== false ? " error" : ""}`}
+                    onClick={() => {
+                      selectFrame(f.id);
+                      toggleExpand(f.id);
+                    }}
+                  >
+                    <span className="c-time">{f.time}</span>
+                    <span className="c-dir">
+                      <DirCell dir={f.dir} />
                     </span>
-                    <FieldPairs frame={f} proto={proto} />
+                    <span className="c-no">#{f.no}</span>
+                    <span style={{ width: 130, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: f.protocolId === "raw" ? "var(--t4)" : "var(--accent)", fontSize: 11, padding: "0 6px", fontWeight: 500 }}>
+                      {f.protocolId === "raw" ? "原始透传" : title}
+                    </span>
+                    <span className="c-src">{SOURCE_LABEL[f.source]}</span>
+                    <span className="c-hex" style={{ color: "var(--t1)", fontFamily: "var(--font-sans)" }}>
+                      {viewMode === "ascii" && f.matched === false ? bytesToString(f.bytes) : meaning}
+                    </span>
+                    <span className="c-len">{f.bytes.length}B</span>
                   </div>
-                )}
-              </div>
-            ))}
+                  {open && (
+                    <div style={{ padding: "4px 12px 8px 36px" }}>
+                      <FrameDetailCard
+                        frame={f}
+                        proto={p}
+                        onFillSend={(hex) => {
+                          setSendMode("hex");
+                          setSendInput(hex);
+                        }}
+                        onQuickProto={(hex, dir) => openQuickProto(hex, dir)}
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
             <div ref={streamEndRef} />
           </div>
         </>
@@ -783,6 +928,14 @@ export function TerminalPage() {
                   >
                     <Icon cp={loopingProto ? IC.close : IC.play} size={10} color="#fff" />
                     <span>{loopingProto ? "停止轮询" : "轮询勾选报文"}</span>
+                  </button>
+                  <button
+                    className={showAllProtoDirs ? "chip active" : "chip"}
+                    style={{ height: 22, fontSize: 10 }}
+                    title="默认仅列出「发 / 收发」类可下发协议，点击切换查看全部"
+                    onClick={() => setShowAllProtoDirs((v) => !v)}
+                  >
+                    {showAllProtoDirs ? "显示全部协议" : "仅发协议"}
                   </button>
                   <button
                     className="btn sm"
@@ -1167,6 +1320,29 @@ export function TerminalPage() {
                 <span className="input-box" style={{ flex: 1 }}>
                   <input value={qpName} onChange={(e) => setQpName(e.target.value)} placeholder="如：主板状态上报协议" autoFocus />
                 </span>
+              </div>
+
+              <div className="field-line">
+                <span className="k" style={{ width: 82 }}>协议分类</span>
+                <div style={{ display: "flex", gap: 6, flex: 1 }}>
+                  {(
+                    [
+                      { k: "tx", label: "发 · 主动下发" },
+                      { k: "rx", label: "收 · 接收解析" },
+                      { k: "both", label: "收发通用" },
+                    ] as { k: ProtocolDirection; label: string }[]
+                  ).map((d) => (
+                    <button
+                      key={d.k}
+                      type="button"
+                      className={qpDir === d.k ? "chip active" : "chip"}
+                      style={{ flex: 1, justifyContent: "center" }}
+                      onClick={() => setQpDir(d.k)}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="field-line">

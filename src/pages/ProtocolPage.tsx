@@ -673,6 +673,35 @@ export function ProtocolPage() {
             <span className="tag-mini" title="点击修改协议名称 / 版本" style={{ cursor: "pointer" }} onClick={editMeta}>
               {active.version}
             </span>
+            <div style={{ display: "inline-flex", gap: 2, background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", padding: 2, borderRadius: 6, marginLeft: 4 }}>
+              {(
+                [
+                  ["tx", "发 · 主动下发"],
+                  ["rx", "收 · 接收解析"],
+                  ["both", "收发通用"],
+                ] as const
+              ).map(([dirKey, dirLabel]) => {
+                const curDir = active.direction ?? "both";
+                return (
+                  <button
+                    key={dirKey}
+                    type="button"
+                    className={curDir === dirKey ? "chip active" : "chip"}
+                    style={{ height: 20, fontSize: 10, padding: "0 7px" }}
+                    onClick={() => updateProtocol(active.id, { direction: dirKey })}
+                    title={
+                      dirKey === "rx"
+                        ? "「收」协议专用于在终端自动识别设备上报数据并展示用途"
+                        : dirKey === "tx"
+                          ? "「发」协议出现在快捷发送列表中用于主动下发"
+                          : "同时用于发送和接收解析"
+                    }
+                  >
+                    {dirLabel}
+                  </button>
+                );
+              })}
+            </div>
             {sample.length > 0 &&
               (rt?.ok ? (
                 <span className="pill green" style={{ height: 18 }}>

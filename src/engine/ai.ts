@@ -788,11 +788,15 @@ export function localDraft(text: string): DraftResult {
     for (const [head, list] of byHead) {
       const grp = tsv.groups.find((g) => g.head === head);
       const alg = grp?.checksumAlg ?? "ADD8";
+      const dirTxt = `${grp?.dir ?? ""} ${list.map((m) => m.name).join(" ")}`;
+      const isRx = /应答|回复|上报|反馈|响应|控制板\s*[→>-]+\s*CSVS/i.test(dirTxt);
+      const isTx = /请求|下发|设定|控制|CSVS\s*[→>-]+\s*/i.test(dirTxt) && !isRx;
       protos.push({
         ...BINARY_PROTOCOL,
         id: `draft-${Date.now()}-${idx++}`,
         name: grp?.dir ? grp.dir.replace(/\s*->\s*/g, " → ").trim() : `协议 ${head}`,
         version: "v1",
+        direction: isRx ? "rx" : isTx ? "tx" : "both",
         checksum: { algorithm: alg, from: 0, to: "len-1", endian: "little" },
         messages: list,
         sampleFrame: sample.length ? toHex(sample) : "",

@@ -170,7 +170,7 @@ export function Inspector() {
                     style={{ color: "var(--accent)", borderColor: "#bfdbfe", background: "var(--bg-blue)" }}
                     title="直接在当前收发界面以这帧报文为参考新建一条协议并立即启用解析"
                     onClick={() => {
-                      window.dispatchEvent(new CustomEvent("serialmind:quick-proto", { detail: toHex(frame.bytes) }));
+                      window.dispatchEvent(new CustomEvent("serialmind:quick-proto", { detail: { hex: toHex(frame.bytes), dir: frame.dir } }));
                     }}
                   >
                     + 以此帧建协议
