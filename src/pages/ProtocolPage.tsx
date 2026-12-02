@@ -100,7 +100,60 @@ function formatFieldValue(f: PdlField): string {
   return String(f.value ?? 0);
 }
 
-/** 值输入框：本地草稿态编辑，不打断负数 `-` 或多字节 HEX 输入 */
+/** 通用失焦提交文本/数值输入框：输入过程不触发解析校验报错，移出焦点或按回车再验证提交 */
+function BlurInput({
+  value,
+  className,
+  type = "text",
+  min,
+  placeholder,
+  title,
+  onFocusChange,
+  onCommit,
+}: {
+  value: string;
+  className?: string;
+  type?: "text" | "number";
+  min?: number;
+  placeholder?: string;
+  title?: string;
+  onFocusChange?: (focused: boolean) => void;
+  onCommit: (val: string) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) setDraft(value);
+  }, [value, focused]);
+
+  return (
+    <input
+      type={type}
+      min={min}
+      className={className}
+      placeholder={placeholder}
+      title={title}
+      value={focused ? draft : value}
+      onFocus={() => {
+        setFocused(true);
+        setDraft(value);
+        onFocusChange?.(true);
+      }}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => {
+        setFocused(false);
+        onFocusChange?.(false);
+        onCommit(draft);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") e.currentTarget.blur();
+      }}
+    />
+  );
+}
+
+/** 值输入框：输入过程完全自由不报错、不抢改，移出文本框或按回车才校验提交 */
 function FieldValueInput({
   field,
   onCommit,
@@ -147,7 +200,7 @@ function FieldValueInput({
     <input
       className="cell-input"
       value={focused ? draft : formatted}
-      title={field.valueFormat === "hex" ? "十六进制填写，如 0A" : "十进制、0x十六进制、或 DE 21 09 字节串"}
+      title={field.valueFormat === "hex" ? "十六进制填写（移出或回车生效）" : "十进制、0x十六进制或字节串（移出或回车生效）"}
       placeholder={field.valueFormat === "hex" ? "0A" : "0 / 0x1F / DE 21"}
       onFocus={(e) => {
         setFocused(true);
@@ -155,13 +208,7 @@ function FieldValueInput({
         e.currentTarget.select();
       }}
       onChange={(e) => {
-        const val = e.target.value;
-        setDraft(val);
-        const s = val.trim();
-        // 输入完整数字或明确 HEX 时即时同步预览，中间态如 "-" 暂不强制覆盖
-        if (s && s !== "-" && !s.endsWith("x") && !s.endsWith("X")) {
-          applyDraft(val);
-        }
+        setDraft(e.target.value);
       }}
       onBlur={() => {
         setFocused(false);
@@ -207,6 +254,8 @@ export function ProtocolPage() {
   const [overFieldId, setOverFieldId] = useState<string | null>(null);
   const [enumEditor, setEnumEditor] = useState<EnumEditorState | null>(null);
   const [multiOpenId, setMultiOpenId] = useState<string>("");
+  const [sampleFocused, setSampleFocused] = useState(false);
+  const [enumFocusIdx, setEnumFocusIdx] = useState<number | null>(null);
 
   useEffect(() => {
     if (!multiOpenId) return;
@@ -820,12 +869,13 @@ export function ProtocolPage() {
                 </span>
 
                 <span className="c-fsize">
-                  <input
+                  <BlurInput
                     className="cell-input num"
                     value={f.sizeExpr ?? String(f.size)}
-                    title={f.sizeExpr ? "长度由表达式算出" : "固定字节数（≥2 字节可配置大小端）"}
-                    onChange={(e) => {
-                      const raw = e.target.value.trim();
+                    title={f.sizeExpr ? "长度由表达式算出（移出或回车生效）" : "固定字节数（≥2 字节可配置大小端，移出或回车生效）"}
+                    onCommit={(rawStr) => {
+                      const raw = rawStr.trim();
+                      if (!raw) return;
                       if (/^\d+$/.test(raw)) {
                         const nextSize = Math.max(1, Number(raw));
                         updateField(f.id, {
@@ -834,7 +884,7 @@ export function ProtocolPage() {
                           ...(nextSize > 1 && !f.byteOrder ? { byteOrder: "ABCD" } : {}),
                         });
                       } else {
-                        updateField(f.id, { sizeExpr: raw || undefined });
+                        updateField(f.id, { sizeExpr: raw });
                       }
                     }}
                   />
@@ -1141,11 +1191,10 @@ export function ProtocolPage() {
             <div className="field-line">
               <span className="k">帧头HEX</span>
               <span className="input-box">
-                <input
+                <BlurInput
                   value={prefix}
-                  placeholder="AA 55（可留空）"
-                  onChange={(e) => {
-                    const val = e.target.value;
+                  placeholder="AA 55（可留空，移出后生效）"
+                  onCommit={(val) => {
                     setPrefix(val);
                     syncToStore(messages, framing, gapMs, val);
                   }}
@@ -1155,13 +1204,13 @@ export function ProtocolPage() {
             <div className="field-line">
               <span className="k">静默间隔</span>
               <span className="input-box">
-                <input
+                <BlurInput
                   className="num"
                   value={String(gapMs)}
-                  onChange={(e) => {
-                    const val = Number(e.target.value) || 0;
-                    setGapMs(val);
-                    syncToStore(messages, framing, val);
+                  onCommit={(val) => {
+                    const num = Math.max(0, Number(val.trim()) || 0);
+                    setGapMs(num);
+                    syncToStore(messages, framing, num);
                   }}
                 />
                 <span className="unit">ms</span>
@@ -1201,13 +1250,13 @@ export function ProtocolPage() {
             <div className="field-line" style={{ padding: "4px 10px" }}>
               <span className="k" title="从第几字节开始参与校验计算（例如跳过 2 字节帧头就填 2）">校验起点</span>
               <span className="input-box">
-                <input
+                <BlurInput
                   type="number"
                   className="num"
                   min={0}
-                  value={checksumFrom}
-                  onChange={(e) => {
-                    const v = Math.max(0, Number(e.target.value) || 0);
+                  value={String(checksumFrom)}
+                  onCommit={(val) => {
+                    const v = Math.max(0, Number(val.trim()) || 0);
                     setChecksumFrom(v);
                     syncToStore(messages, framing, gapMs, prefix, algorithm, v);
                   }}
@@ -1233,11 +1282,11 @@ export function ProtocolPage() {
             </div>
             <div className="field-line" style={{ padding: "6px 10px 0" }}>
               <span className="input-box" style={{ flex: 1 }}>
-                <input
+                <BlurInput
                   value={sampleHex}
-                  placeholder="粘贴一帧真实报文，例如 DE 21 09 F6 60 00 00 00"
-                  onChange={(e) => {
-                    const val = e.target.value;
+                  placeholder="粘贴真实报文后移出或回车验证，如 DE 21 09 F6 60 00 00 00"
+                  onFocusChange={setSampleFocused}
+                  onCommit={(val) => {
                     setSampleHex(val);
                     syncToStore(messages, framing, gapMs, prefix, algorithm, checksumFrom, val);
                   }}
@@ -1245,7 +1294,9 @@ export function ProtocolPage() {
               </span>
             </div>
             <div style={{ padding: "6px 10px 10px", fontSize: 9, lineHeight: 1.6 }}>
-              {!sample.length ? (
+              {sampleFocused ? (
+                <span style={{ color: "var(--t4)" }}>编辑中，移出文本框或按回车后自动验证并识别算法…</span>
+              ) : !sample.length ? (
                 <span style={{ color: "var(--t4)" }}>填一帧真实样例可自动比对字段与穷举校验算法</span>
               ) : rt ? (
                 <>
@@ -1396,6 +1447,8 @@ export function ProtocolPage() {
                           <input
                             value={row.keyText}
                             placeholder="1 或 0x01"
+                            onFocus={() => setEnumFocusIdx(idx)}
+                            onBlur={() => setEnumFocusIdx((cur) => (cur === idx ? null : cur))}
                             onChange={(e) =>
                               setEnumEditor((st) =>
                                 st
@@ -1408,8 +1461,19 @@ export function ProtocolPage() {
                             }
                           />
                         </span>
-                        <span className="tag-mini num" style={{ minWidth: 74, textAlign: "center", color: parsed === null ? "var(--red)" : "var(--t3)" }}>
-                          {parsed === null ? "无效值" : `${parsed} / 0x${parsed.toString(16).toUpperCase().padStart(2, "0")}`}
+                        <span
+                          className="tag-mini num"
+                          style={{
+                            minWidth: 74,
+                            textAlign: "center",
+                            color: enumFocusIdx === idx ? "var(--t4)" : parsed === null ? "var(--red)" : "var(--t3)",
+                          }}
+                        >
+                          {enumFocusIdx === idx && parsed === null
+                            ? "输入中..."
+                            : parsed === null
+                              ? "无效值"
+                              : `${parsed} / 0x${parsed.toString(16).toUpperCase().padStart(2, "0")}`}
                         </span>
                         <span className="input-box" style={{ flex: 1 }}>
                           <input

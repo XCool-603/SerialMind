@@ -2,10 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore, type Frame, type Source } from "../engine/store";
 import { toHex, asciiView, bytesToString, parseHex, stringToBytes } from "../engine/bytes";
 import { Icon, IC } from "../components/Icon";
-import type { PdlMessage, PdlProtocol } from "../engine/pdl";
-import { encodeMessage } from "../engine/codec";
+import { PROTOCOL_TEMPLATES, type PdlField, type PdlMessage, type PdlProtocol } from "../engine/pdl";
+import { detectChecksum, encodeMessage } from "../engine/codec";
 import { download, stampName } from "../lib/download";
-import { ALGORITHM_GROUPS, ALGORITHM_META } from "../engine/crc";
+import { ALGORITHM_GROUPS, ALGORITHM_META, type ChecksumAlgorithm } from "../engine/crc";
 
 const SOURCE_LABEL: Record<Source, string> = {
   device: "设备",
@@ -91,6 +91,50 @@ function getMessageBytes(p: PdlProtocol, msg: PdlMessage): number[] {
   }
 }
 
+/** 失焦才校验提交的数字框，避免输入过程中自动跳回 0 */
+function TermNumInput({
+  value,
+  style,
+  title,
+  onCommit,
+}: {
+  value: number;
+  style?: React.CSSProperties;
+  title?: string;
+  onCommit: (n: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) setDraft(String(value));
+  }, [value, focused]);
+
+  return (
+    <input
+      type="text"
+      inputMode="numeric"
+      style={style}
+      title={title}
+      value={focused ? draft : String(value)}
+      onFocus={(e) => {
+        setFocused(true);
+        setDraft(String(value));
+        e.currentTarget.select();
+      }}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => {
+        setFocused(false);
+        const n = Number(draft.trim());
+        onCommit(Number.isFinite(n) && n > 0 ? Math.round(n) : value);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") e.currentTarget.blur();
+      }}
+    />
+  );
+}
+
 export function TerminalPage() {
   const {
     frames,
@@ -142,12 +186,22 @@ export function TerminalPage() {
     protocols,
     activeProtocolId,
     setActiveProtocol,
+    createProtocol,
+    updateProtocol,
   } = useStore();
 
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const [frameQuery, setFrameQuery] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [histCursor, setHistCursor] = useState(-1);
+  const [sendFocused, setSendFocused] = useState(false);
+  const [quickProtoOpen, setQuickProtoOpen] = useState(false);
+  const [qpName, setQpName] = useState("");
+  const [qpMode, setQpMode] = useState<"fromHex" | "template">("fromHex");
+  const [qpTpl, setQpTpl] = useState("plc");
+  const [qpHex, setQpHex] = useState("");
+  const [qpSplit, setQpSplit] = useState("");
+  const [qpPrefix, setQpPrefix] = useState("");
   const [sendHistory, setSendHistory] = useState<{ mode: "hex" | "text"; content: string }[]>(() => {
     try {
       const raw = localStorage.getItem("serialmind.sendHistory");
@@ -260,6 +314,108 @@ export function TerminalPage() {
     sendCurrent();
   };
 
+  const openQuickProto = (seedHex?: string) => {
+    const selFrame = frames.find((f) => f.id === selectedFrameId) ?? frames[frames.length - 1];
+    const autoHex =
+      seedHex !== undefined
+        ? seedHex
+        : selFrame
+          ? toHex(selFrame.bytes)
+          : sendMode === "hex" && parseHex(sendInput).length > 0
+            ? toHex(parseHex(sendInput))
+            : "";
+    setQpName(`协议${protocols.length + 1}`);
+    setQpHex(autoHex);
+    setQpMode(autoHex ? "fromHex" : "template");
+    setQpTpl("plc");
+    setQpSplit("");
+    setQpPrefix(autoHex ? toHex(parseHex(autoHex).slice(0, 2)) : "");
+    setQuickProtoOpen(true);
+  };
+
+  useEffect(() => {
+    const onQuick = (ev: Event) => {
+      const ce = ev as CustomEvent<string | undefined>;
+      openQuickProto(ce.detail);
+    };
+    window.addEventListener("serialmind:quick-proto", onQuick);
+    return () => window.removeEventListener("serialmind:quick-proto", onQuick);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [frames.length, selectedFrameId, protocols.length, sendMode, sendInput]);
+
+  const submitQuickProto = (goToEditor: boolean) => {
+    const name = qpName.trim() || `协议${protocols.length + 1}`;
+    if (qpMode === "template") {
+      const id = createProtocol(name, qpTpl);
+      setActiveProtocol(id);
+      setQuickProtoOpen(false);
+      if (goToEditor) setView("protocol");
+      return;
+    }
+    const bytes = parseHex(qpHex);
+    if (!bytes.length) {
+      const id = createProtocol(name, "blank");
+      setActiveProtocol(id);
+      setQuickProtoOpen(false);
+      if (goToEditor) setView("protocol");
+      return;
+    }
+    const parts = qpSplit
+      .split(/[,，]+/)
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .map((x) => {
+        const [sizeStr, ...nameParts] = x.split(":");
+        return { size: Number(sizeStr.trim()), name: nameParts.join(":").trim() };
+      })
+      .filter((p) => Number.isFinite(p.size) && p.size > 0);
+
+    const whole = parts.length === 0;
+    const useParts = whole ? [{ size: bytes.length, name: "frame" }] : parts;
+    let off = 0;
+    const out: PdlField[] = [];
+    for (let i = 0; i < useParts.length; i++) {
+      const size = Math.min(useParts[i].size, bytes.length - off);
+      if (size <= 0) break;
+      const seg = bytes.slice(off, off + size);
+      const isHeader = i === 0 && off === 0 && !whole;
+      const given = useParts[i].name;
+      out.push({
+        id: `f${Date.now()}_${i}`,
+        name: given || (isHeader ? "header" : `field${i + 1}`),
+        type: isHeader || size > 4 ? "bytes" : "uint",
+        size,
+        offset: off,
+        byteOrder: size > 1 ? "ABCD" : undefined,
+        value: size <= 4 ? seg.reduce((acc, b) => (acc << 8) | b, 0) : 0,
+        valueFormat: "hex",
+        hex: whole || isHeader ? toHex(seg) : undefined,
+        desc: whole ? "整帧报文" : isHeader ? "帧头" : `字段 ${i + 1}`,
+      });
+      off += size;
+    }
+    const id = createProtocol(name, "blank");
+    const created = useStore.getState().protocols.find((p) => p.id === id);
+    const msg: PdlMessage = { id: "frame", name: "默认报文", fields: out };
+    const matchedCrc =
+      created && bytes.length >= 3 ? detectChecksum({ ...created, messages: [msg] }, bytes).find((c) => c.ok) : undefined;
+    updateProtocol(id, {
+      messages: [msg],
+      sampleFrame: toHex(bytes),
+      framing: {
+        mode: "fixed",
+        gapMs: 20,
+        prefix: qpPrefix.trim() || undefined,
+      },
+      ...(matchedCrc && created
+        ? { checksum: { ...created.checksum, algorithm: matchedCrc.alg as ChecksumAlgorithm } }
+        : {}),
+    });
+    setActiveProtocol(id);
+    setQuickProtoOpen(false);
+    if (goToEditor) setView("protocol");
+  };
+
   useEffect(() => {
     if (autoScroll && streamEndRef.current) {
       streamEndRef.current.scrollIntoView({ behavior: "auto" });
@@ -308,7 +464,7 @@ export function TerminalPage() {
           </button>
         ))}
 
-        {/* 解析协议选择：支持切回「原始透传」 */}
+        {/* 解析协议选择：支持切回「原始透传」 + 直接添加协议 */}
         <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 8px", background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", borderRadius: 6 }}>
           <Icon cp={IC.protocol} size={12} color={proto ? "var(--accent)" : "var(--t4)"} />
           <span style={{ fontSize: 11, color: "var(--t2)", fontWeight: 500 }}>解析:</span>
@@ -328,6 +484,14 @@ export function TerminalPage() {
               </option>
             ))}
           </select>
+          <button
+            className="btn sm"
+            style={{ height: 20, padding: "0 6px", fontSize: 10, color: "var(--accent)", borderColor: "#bfdbfe", background: "var(--bg-blue)" }}
+            onClick={() => openQuickProto()}
+            title="不用切页面，直接在收发中新建协议（会自动预填当前/最近一帧报文）"
+          >
+            + 协议
+          </button>
         </div>
 
         {/* 搜索过滤框 */}
@@ -584,11 +748,10 @@ export function TerminalPage() {
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 10, color: "var(--t2)" }}>
                 <span>轮询间隔</span>
-                <input
-                  type="number"
+                <TermNumInput
                   style={{ width: 55, height: 20, background: "var(--bg-app)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 3, padding: "0 4px", fontSize: 10 }}
                   value={loopIntervalMs}
-                  onChange={(e) => setLoopIntervalMs(Number(e.target.value))}
+                  onCommit={setLoopIntervalMs}
                 />
                 <span>ms</span>
               </label>
@@ -822,8 +985,11 @@ export function TerminalPage() {
 
           <input
             className="send-input"
-            style={hexInvalid ? { borderColor: "var(--red)" } : undefined}
+            style={!sendFocused && hexInvalid ? { borderColor: "var(--red)" } : undefined}
+            title={!sendFocused && hexInvalid ? "当前内容不是有效的十六进制字节（如 01 03 00）" : undefined}
             value={sendInput}
+            onFocus={() => setSendFocused(true)}
+            onBlur={() => setSendFocused(false)}
             onChange={(e) => {
               setSendInput(e.target.value);
               setHistCursor(-1);
@@ -895,11 +1061,10 @@ export function TerminalPage() {
               <Icon cp={IC.refresh} size={10} color={periodSend ? "#fff" : "var(--t3)"} />
               定时
             </button>
-            <input
-              type="number"
+            <TermNumInput
               style={{ width: 50, height: 20, background: "var(--bg-app)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 3, padding: "0 4px", fontSize: 10 }}
               value={periodMs}
-              onChange={(e) => setPeriodMs(Number(e.target.value))}
+              onCommit={setPeriodMs}
               title="定时周期 (ms)"
             />
             <span style={{ fontSize: 10 }}>ms</span>
@@ -966,6 +1131,140 @@ export function TerminalPage() {
           </button>
         </div>
       </div>
+
+      {/* 在收发页直接新建协议弹窗 */}
+      {quickProtoOpen && (
+        <div className="modal-mask" onClick={() => setQuickProtoOpen(false)}>
+          <div className="modal" style={{ width: 560 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span className="modal-icon" style={{ background: "var(--bg-blue)" }}>
+                <Icon cp={IC.protocol} size={12} color="var(--accent)" />
+              </span>
+              <div style={{ flex: 1 }}>
+                <div className="modal-title">在收发中直接添加协议</div>
+                <div className="modal-sub">无需切走页面：可从抓到的报文快速生成，或选用常用模板并立即启用解析</div>
+              </div>
+              <button className="modal-close" onClick={() => setQuickProtoOpen(false)}>
+                <Icon cp={IC.close} size={13} color="var(--t3)" />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="field-line">
+                <span className="k" style={{ width: 82 }}>协议名称</span>
+                <span className="input-box" style={{ flex: 1 }}>
+                  <input value={qpName} onChange={(e) => setQpName(e.target.value)} placeholder="如：主板状态上报协议" autoFocus />
+                </span>
+              </div>
+
+              <div className="field-line">
+                <span className="k" style={{ width: 82 }}>创建方式</span>
+                <div className="row gap-6" style={{ flex: 1 }}>
+                  <button
+                    type="button"
+                    className={qpMode === "fromHex" ? "chip active" : "chip"}
+                    onClick={() => setQpMode("fromHex")}
+                  >
+                    从收发报文建协议
+                  </button>
+                  <button
+                    type="button"
+                    className={qpMode === "template" ? "chip active" : "chip"}
+                    onClick={() => setQpMode("template")}
+                  >
+                    从标准模板新建
+                  </button>
+                </div>
+              </div>
+
+              {qpMode === "fromHex" ? (
+                <>
+                  <div className="field-line">
+                    <span className="k" style={{ width: 82 }}>参考报文</span>
+                    <span className="input-box" style={{ flex: 1 }}>
+                      <input
+                        value={qpHex}
+                        onChange={(e) => setQpHex(e.target.value)}
+                        placeholder="粘贴十六进制帧，如 DE 21 09 F6 60 01 00 00"
+                      />
+                    </span>
+                  </div>
+                  <div className="field-line">
+                    <span className="k" style={{ width: 82 }}>字段切分</span>
+                    <span className="input-box" style={{ flex: 1 }}>
+                      <input
+                        value={qpSplit}
+                        onChange={(e) => setQpSplit(e.target.value)}
+                        placeholder="留空=整帧；或填如 2:header,1:len,1:cmd,2:data,1:sum"
+                      />
+                    </span>
+                  </div>
+                  <div className="field-line">
+                    <span className="k" style={{ width: 82 }}>帧头HEX</span>
+                    <span className="input-box" style={{ flex: 1 }}>
+                      <input value={qpPrefix} onChange={(e) => setQpPrefix(e.target.value)} placeholder="可选，如 AA 55" />
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 10, color: "var(--t3)", background: "var(--bg-panel-2)", padding: "6px 8px", borderRadius: 6, border: "1px solid var(--line-3)" }}>
+                    当前报文：{parseHex(qpHex).length} 字节
+                    {(() => {
+                      const bs = parseHex(qpHex);
+                      if (!bs.length) return "（请粘贴有效 HEX 字节，或切到标准模板）";
+                      const sizes = qpSplit
+                        .split(/[,，]+/)
+                        .map((x) => Number(x.split(":")[0]))
+                        .filter((n) => Number.isFinite(n) && n > 0);
+                      const use = sizes.length ? sizes : [bs.length];
+                      let off = 0;
+                      const segs: string[] = [];
+                      for (const sz of use) {
+                        const chunk = bs.slice(off, off + sz);
+                        if (!chunk.length) break;
+                        segs.push(`${off}~${off + chunk.length - 1}: ${toHex(chunk)}`);
+                        off += chunk.length;
+                      }
+                      return segs.length ? ` · 切分：${segs.join(" | ")}` : "";
+                    })()}
+                  </div>
+                </>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {PROTOCOL_TEMPLATES.map((t) => (
+                    <label
+                      key={t.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        padding: "7px 10px",
+                        borderRadius: 6,
+                        border: `1px solid ${qpTpl === t.id ? "var(--accent)" : "var(--line-2)"}`,
+                        background: qpTpl === t.id ? "var(--bg-blue)" : "var(--bg-panel-2)",
+                        cursor: "pointer",
+                        fontSize: 11,
+                      }}
+                    >
+                      <input type="radio" checked={qpTpl === t.id} onChange={() => setQpTpl(t.id)} />
+                      <span style={{ fontWeight: 600, color: "var(--t1)" }}>{t.label}</span>
+                      <span style={{ color: "var(--t3)" }}>— {t.desc}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="modal-foot">
+              <button type="button" className="btn" onClick={() => setQuickProtoOpen(false)}>取消</button>
+              <span className="spacer" />
+              <button type="button" className="btn" onClick={() => submitQuickProto(true)}>
+                创建并去协议页编辑
+              </button>
+              <button type="button" className="btn-primary" onClick={() => submitQuickProto(false)}>
+                <Icon cp={IC.check} size={12} color="#fff" />
+                <span>创建并留在终端解析</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -213,7 +213,7 @@ interface State {
   updateRole: (id: string, patch: Partial<RoleItem>) => void;
   deleteRole: (id: string) => void;
 
-  createProtocol: (name: string, templateId?: string) => void;
+  createProtocol: (name: string, templateId?: string) => string;
   updateProtocol: (id: string, patch: Partial<PdlProtocol>) => void;
   duplicateProtocol: () => void;
   deleteProtocol: (id: string) => void;
@@ -1117,6 +1117,7 @@ export const useStore = create<State>((set, get) => {
         serialMsg: `已新建协议「${name}」（${tpl.label}）`,
       });
       scheduleSave();
+      return p.id;
     },
     updateProtocol: (id, patch) => {
       set((s) => ({

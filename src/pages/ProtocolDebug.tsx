@@ -10,6 +10,46 @@ interface Props {
   msg: PdlMessage;
 }
 
+function DebugFieldInput({
+  value,
+  className,
+  title,
+  onCommit,
+}: {
+  value: string;
+  className: string;
+  title?: string;
+  onCommit: (raw: string) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) setDraft(value);
+  }, [value, focused]);
+
+  return (
+    <input
+      className={className}
+      value={focused ? draft : value}
+      title={title}
+      onFocus={(e) => {
+        setFocused(true);
+        setDraft(value);
+        e.currentTarget.select();
+      }}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => {
+        setFocused(false);
+        onCommit(draft);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") e.currentTarget.blur();
+      }}
+    />
+  );
+}
+
 function buildInitValues(msg: PdlMessage): Record<string, number> {
   const init: Record<string, number> = {};
   for (const f of msg.fields) {
@@ -163,19 +203,19 @@ export function ProtocolDebug({ proto, msg }: Props) {
                       </span>
                     ) : f.hex !== undefined ? (
                       base === "hex" ? (
-                        <input
+                        <DebugFieldInput
                           className="cell-input pdbg-input"
                           value={hexEdits[f.id] ?? f.hex}
-                          title="固定字节（HEX），可直接改"
-                          onChange={(e) => setHexEdits((h) => ({ ...h, [f.id]: e.target.value }))}
+                          title="固定字节（HEX），失焦或回车生效"
+                          onCommit={(raw) => setHexEdits((h) => ({ ...h, [f.id]: raw }))}
                         />
                       ) : (
-                        <input
+                        <DebugFieldInput
                           className="cell-input num pdbg-input"
                           value={String(parseInt((hexEdits[f.id] ?? f.hex ?? "").replace(/[^0-9a-fA-F]/g, "") || "0", 16))}
-                          title="十进制，改完自动转回 HEX 字节"
-                          onChange={(e) => {
-                            const n = Number(e.target.value.trim()) || 0;
+                          title="十进制，失焦或回车自动转回 HEX 字节"
+                          onCommit={(raw) => {
+                            const n = Number(raw.trim()) || 0;
                             const hex = n
                               .toString(16)
                               .toUpperCase()
@@ -242,17 +282,17 @@ export function ProtocolDebug({ proto, msg }: Props) {
                         <span className="switch-knob" />
                       </button>
                     ) : (
-                      <input
+                      <DebugFieldInput
                         className="cell-input num pdbg-input"
                         value={base === "hex" ? asHex : asDec}
-                        title={`${base === "hex" ? "十六进制" : "十进制"} · ${size} 字节 · 实际字节 ${asHex.match(/../g)?.join(" ") ?? ""}`}
-                        onChange={(e) => {
-                          const raw = e.target.value.trim();
-                          if (!raw) {
+                        title={`${base === "hex" ? "十六进制" : "十进制"} · ${size} 字节 · 失焦或回车生效`}
+                        onCommit={(raw) => {
+                          const s = raw.trim();
+                          if (!s) {
                             setValues((v) => ({ ...v, [f.name]: 0 }));
                             return;
                           }
-                          const n = base === "hex" ? parseInt(raw.replace(/^0x/i, ""), 16) : Number(raw.replace(/^0x/i, "0x"));
+                          const n = base === "hex" ? parseInt(s.replace(/^0x/i, ""), 16) : Number(s);
                           setValues((v) => ({ ...v, [f.name]: Number.isFinite(n) ? n : 0 }));
                         }}
                       />

@@ -163,7 +163,9 @@ export function HelpModal({ onClose }: { onClose: () => void }) {
                 • <b>发送历史回溯</b>：在底部发送框按键盘 <code style={CODE_STYLE}>↑ / ↓</code> 可切换最近发送过的 20 条指令/报文，也可点 <code style={CODE_STYLE}>历史 ▾</code> 鼠标选取。
                 <br />• <b>一键存为快捷指令</b>：输入框有内容时右侧会出现 <code style={CODE_STYLE}>+ 存快捷</code>，点一下即收入下方抽屉，支持勾选多条定时间隔轮询。
                 <br />• <b>日志过滤</b>：工具栏搜索框支持按 HEX 字节、ASCII 文本、所属协议名或「错」（筛选校验失败帧）实时过滤。
+                <br />• <b>收发中直接添加协议</b>：不用离开终端页！点工具栏解析框旁的 <code style={CODE_STYLE}>+ 协议</code>，或在右侧选中一帧报文后点 <code style={CODE_STYLE}>+ 以此帧建协议</code>，即可直接新建协议并立即启用解析。
                 <br />• <b>抓包转协议验证</b>：点中终端里的任意一帧，在右侧「字段解析」卡片底部可一键 <code style={CODE_STYLE}>复制 HEX</code>、<code style={CODE_STYLE}>填入发送框</code> 修改重发，或直接点 <code style={CODE_STYLE}>用作样例校验</code> 跳到协议页对比和识别校验算法。
+                <br />• <b>防打扰输入</b>：数值、长度表达式、样例帧与发送 HEX 均在移出文本框或按回车后才做校验与提交，输入中间态不再报错抢光标。
                 <br />• <b>自动追加校验</b>：HEX 发送模式下勾选 <code style={CODE_STYLE}>自动校验</code> 可选 22 种算法自动计算并附加在发送内容末尾。
               </div>
             </div>

@@ -40,15 +40,12 @@ function NumInput({
         e.currentTarget.select();
       }}
       onChange={(e) => {
-        const s = e.target.value;
-        setDraft(s);
-        if (s !== "" && s !== "-" && Number.isFinite(Number(s))) {
-          onCommit(Number(s));
-        }
+        setDraft(e.target.value);
       }}
       onBlur={() => {
         setFocused(false);
-        const n = Number(draft.trim());
+        const s = draft.trim();
+        const n = s === "" ? 0 : Number(s);
         onCommit(Number.isFinite(n) ? n : 0);
       }}
       onKeyDown={(e) => {
