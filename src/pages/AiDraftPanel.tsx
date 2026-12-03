@@ -229,7 +229,7 @@ export function AiDraftPanel() {
       }
     }
     setDraft(null);
-    toggleAi();
+    if (useStore.getState().aiOpen) toggleAi();
     setView("protocol");
   };
   const runCaseLocal = () => {

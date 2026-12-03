@@ -5,7 +5,7 @@ import { EmptyState } from "../components/Empty";
 import { ProtocolDebug } from "./ProtocolDebug";
 import { parseHex, toHex, type ByteOrder } from "../engine/bytes";
 import { messageLength, type PdlField, type PdlMessage, type PdlProtocol } from "../engine/pdl";
-import { decodeEnumLabels, detectChecksum, formatEnumValue, roundTrip } from "../engine/codec";
+import { decodeEnumLabels, detectChecksum, extractMessageCmdMeta, formatEnumValue, roundTrip } from "../engine/codec";
 import {
   ALGORITHM_GROUPS,
   ALGORITHM_META,
@@ -760,12 +760,37 @@ export function ProtocolPage() {
                 setSelectedId("");
               }}
             >
-              {messages.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}（{m.fields.length} 字段）
-                </option>
-              ))}
+              {messages.map((m) => {
+                const cm = extractMessageCmdMeta(m);
+                return (
+                  <option key={m.id} value={m.id}>
+                    {cm?.hex ? `[0x${cm.hex}] ` : ""}{m.name}（{m.fields.length} 字段）
+                  </option>
+                );
+              })}
             </select>
+            {messages.length > 1 && (
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                {messages.map((m) => {
+                  const cm = extractMessageCmdMeta(m);
+                  if (!cm?.hex) return null;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className={m.id === msgId ? "cmd-chip active" : "cmd-chip"}
+                      title={`切换到 ${m.name}（CMD 0x${cm.hex}）`}
+                      onClick={() => {
+                        setMsgId(m.id);
+                        setSelectedId("");
+                      }}
+                    >
+                      0x{cm.hex}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <button className="btn sm" title="新建报文（复制当前布局）" onClick={addMessage}>
               <Icon cp={IC.plus} size={10} color="var(--t2)" />
               <span>报文</span>

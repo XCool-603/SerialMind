@@ -709,6 +709,7 @@ function extractTsvMessages(text: string): { msgs: PdlMessage[]; groups: TsvGrou
       size: 1,
       offset: off++,
       value: cmdVal,
+      expect: cmdVal,
       valueFormat: "hex",
       desc: `指令 ${cells[cmdIdx].toUpperCase()}`,
     } as PdlField);
@@ -1152,7 +1153,7 @@ type RemoteRawField = {
   desc?: string;
 };
 
-function mapRemoteFields(raw: RemoteRawField[] | undefined, fallbackLen: number): PdlField[] {
+function mapRemoteFields(raw: RemoteRawField[] | undefined, fallbackLen: number, strictCmd = false): PdlField[] {
   const allowed: PdlField["type"][] = ["uint", "int", "float", "bool", "enum", "bitfield", "bytes", "string", "crc", "bcd"];
   const list = (raw ?? []).map((f, i) => {
     const t = allowed.includes(f.type as PdlField["type"]) ? (f.type as PdlField["type"]) : f.hex ? "bytes" : "uint";
@@ -1164,6 +1165,9 @@ function mapRemoteFields(raw: RemoteRawField[] | undefined, fallbackLen: number)
               .filter(([k]) => Number.isFinite(k)),
           )
         : undefined;
+    const isCmd = /^(cmd|func|code|opcode|command|命令字?|指令码?|功能码)$/i.test((f.name || "").trim());
+    const hasMultiEnum = emap && Object.keys(emap).length > 1;
+    const expectVal = strictCmd && isCmd && !hasMultiEnum && typeof f.value === "number" ? f.value : undefined;
     return {
       id: `${f.name || "f"}_${i}`,
       name: f.name || `field${i + 1}`,
@@ -1173,6 +1177,8 @@ function mapRemoteFields(raw: RemoteRawField[] | undefined, fallbackLen: number)
       byteOrder: (f.byteOrder as PdlField["byteOrder"]) ?? undefined,
       hex: f.hex ? String(f.hex).replace(/^0x/i, "").toUpperCase() : undefined,
       value: typeof f.value === "number" ? f.value : 0,
+      expect: expectVal,
+      valueFormat: isCmd ? "hex" : undefined,
       auto: f.auto === "frameLength" ? ("frameLength" as const) : undefined,
       valueExpr: f.valueExpr || undefined,
       enumMap: emap && Object.keys(emap).length ? emap : undefined,
@@ -1208,13 +1214,17 @@ export async function remoteDraft(text: string, cfg: AiConfig): Promise<DraftRes
 
   if (Array.isArray(parsed.protocols) && parsed.protocols.length > 0) {
     protos = parsed.protocols.map((rp, idx) => {
-      const flds = mapRemoteFields(rp.fields, sample.length);
+      const flds = mapRemoteFields(rp.fields, sample.length, parsed.protocols!.length > 1);
       const alg = (rp.checksum?.algorithm || parsed.checksum?.algorithm || "ADD8") as ChecksumAlgorithm;
+      const dirHint = rp.name || "";
+      const isRx = /应答|回复|上报|反馈|响应|控制板\s*[→>-]+\s*CSVS/i.test(dirHint);
+      const isTx = /请求|下发|设定|控制|CSVS\s*[→>-]+\s*/i.test(dirHint) && !isRx;
       return {
         ...BINARY_PROTOCOL,
         id: `draft-${now}-${idx}`,
         name: rp.name || `AI 协议 ${idx + 1}`,
         version: "v1",
+        direction: isRx ? "rx" : isTx ? "tx" : "both",
         checksum: { algorithm: alg, from: 0, to: "len-1", endian: "little" },
         messages: [{ id: `m${idx}`, name: rp.name || `报文 ${idx + 1}`, fields: flds }],
         sampleFrame: sample.length ? toHex(sample) : "",
@@ -1233,7 +1243,7 @@ export async function remoteDraft(text: string, cfg: AiConfig): Promise<DraftRes
         messages: parsed.messages.map((rm, idx) => ({
           id: `m${idx}`,
           name: rm.name || `报文 ${idx + 1}`,
-          fields: mapRemoteFields(rm.fields, sample.length),
+          fields: mapRemoteFields(rm.fields, sample.length, parsed.messages!.length > 1),
         })),
         sampleFrame: sample.length ? toHex(sample) : "",
         updatedAt: "刚刚",

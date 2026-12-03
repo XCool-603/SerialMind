@@ -3,7 +3,7 @@ import { useStore, type Frame, type Source } from "../engine/store";
 import { toHex, asciiView, bytesToString, parseHex, stringToBytes } from "../engine/bytes";
 import { Icon, IC } from "../components/Icon";
 import { PROTOCOL_TEMPLATES, type PdlField, type PdlMessage, type PdlProtocol, type ProtocolDirection } from "../engine/pdl";
-import { autoSplitHexFields, detectChecksum, encodeMessage } from "../engine/codec";
+import { autoSplitHexFields, detectChecksum, encodeMessage, extractMessageCmdMeta, isCmdField } from "../engine/codec";
 import { download, stampName } from "../lib/download";
 import { ALGORITHM_GROUPS, ALGORITHM_META, type ChecksumAlgorithm } from "../engine/crc";
 
@@ -32,6 +32,28 @@ function DirCell({ dir }: { dir: "rx" | "tx" }) {
   );
 }
 
+/** 从一帧记录提取 CMD（十六进制 + 名称） */
+function getFrameCmd(f: Frame): { hex: string; label: string } | null {
+  if (f.cmdHex) {
+    return { hex: f.cmdHex.toUpperCase(), label: f.cmdLabel || f.messageName || "" };
+  }
+  const cmdDecoded = f.fields?.find((d) => isCmdField(d.field));
+  if (!cmdDecoded) return null;
+  const hex =
+    cmdDecoded.raw.length > 0
+      ? cmdDecoded.raw.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join("")
+      : typeof cmdDecoded.value === "number"
+        ? cmdDecoded.value.toString(16).toUpperCase().padStart(Math.max(2, cmdDecoded.field.size * 2), "0")
+        : "";
+  if (!hex) return null;
+  const label =
+    (typeof cmdDecoded.value === "number" ? cmdDecoded.field.enumMap?.[cmdDecoded.value] : undefined) ||
+    f.messageName ||
+    cmdDecoded.field.desc ||
+    "";
+  return { hex, label };
+}
+
 /** 一句话摘要：在终端里直接看出这一帧“是干嘛的”，不展示冗长明细 */
 function summarizeFrame(f: Frame, proto?: PdlProtocol): { title: string; meaning: string } {
   if (f.matched !== false && f.fields && f.fields.length > 0) {
@@ -45,13 +67,14 @@ function summarizeFrame(f: Frame, proto?: PdlProtocol): { title: string; meaning
     const keyFields = f.fields.filter(
       (d) =>
         d.field.type !== "crc" &&
+        !isCmdField(d.field) &&
         !d.field.hex &&
         !d.field.auto &&
         !d.field.valueExpr &&
         !/^(head|header|headinv|len|leninv|lencomp|帧头|头反码|长度|长度反码)$/i.test(d.field.name),
     );
 
-    const pairs = (keyFields.length > 0 ? keyFields : f.fields.filter((d) => d.field.type !== "crc"))
+    const pairs = (keyFields.length > 0 ? keyFields : f.fields.filter((d) => d.field.type !== "crc" && !isCmdField(d.field)))
       .slice(0, 4)
       .map((d) => `${d.field.name}=${d.display}`);
     const extra = keyFields.length > 4 ? ` 等${keyFields.length}项` : "";
@@ -276,6 +299,8 @@ export function TerminalPage() {
 
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const [frameQuery, setFrameQuery] = useState("");
+  const [cmdFilter, setCmdFilter] = useState<string>("all");
+  const [quickCmdFilter, setQuickCmdFilter] = useState<string>("all");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [histCursor, setHistCursor] = useState(-1);
   const [sendFocused, setSendFocused] = useState(false);
@@ -317,17 +342,31 @@ export function TerminalPage() {
   const [loopingProto, setLoopingProto] = useState(false);
   const [currentLoopProtoIdx, setCurrentLoopProtoIdx] = useState(0);
 
-  // 展平协议报文：快捷发送抽屉默认只显示「发」与「收发通用」协议，纯「收」协议不混入发送列表
-  const allProtoMsgs = useMemo(() => {
-    const list: { key: string; proto: PdlProtocol; msg: PdlMessage }[] = [];
+  // 展平协议报文：快捷发送抽屉默认只显示「发」与「收发通用」协议，支持按 CMD 筛选
+  const allProtoMsgsRaw = useMemo(() => {
+    const list: { key: string; proto: PdlProtocol; msg: PdlMessage; cmdHex: string; cmdLabel: string }[] = [];
     for (const p of protocols) {
       if (!showAllProtoDirs && p.direction === "rx") continue;
       for (const m of p.messages) {
-        list.push({ key: `${p.id}::${m.id}`, proto: p, msg: m });
+        const cm = extractMessageCmdMeta(m);
+        list.push({ key: `${p.id}::${m.id}`, proto: p, msg: m, cmdHex: cm?.hex ?? "", cmdLabel: cm?.label ?? "" });
       }
     }
     return list;
   }, [protocols, showAllProtoDirs]);
+
+  const quickCmdOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of allProtoMsgsRaw) {
+      if (item.cmdHex && !map.has(item.cmdHex)) map.set(item.cmdHex, item.cmdLabel);
+    }
+    return Array.from(map.entries()).map(([hex, label]) => ({ hex, label }));
+  }, [allProtoMsgsRaw]);
+
+  const allProtoMsgs = useMemo(
+    () => (quickCmdFilter === "all" ? allProtoMsgsRaw : allProtoMsgsRaw.filter((x) => x.cmdHex === quickCmdFilter)),
+    [allProtoMsgsRaw, quickCmdFilter],
+  );
 
   useEffect(() => {
     if (allProtoMsgs.length > 0 && selectedMsgKeys.length === 0) {
@@ -371,18 +410,62 @@ export function TerminalPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [proto?.id]);
 
+  const dirFrames = useMemo(
+    () => (filter === "all" ? frames : frames.filter((f) => f.dir === filter)),
+    [frames, filter],
+  );
+
+  const { cmdOptions, noCmdCount } = useMemo(() => {
+    const map = new Map<string, { hex: string; label: string; count: number }>();
+    // 1) 从当前协议配置收录所有已定义 CMD（按收发方向过滤）
+    for (const p of protocols) {
+      if (filter === "tx" && p.direction === "rx") continue;
+      if (filter === "rx" && p.direction === "tx") continue;
+      for (const m of p.messages) {
+        const cm = extractMessageCmdMeta(m);
+        if (!cm) continue;
+        const keys = cm.allowed.length > 0 ? cm.allowed : cm.primary !== undefined ? [cm.primary] : [];
+        for (const k of keys) {
+          const hex = k.toString(16).toUpperCase().padStart(Math.max(2, cm.size * 2), "0");
+          const lbl = cm.field.enumMap?.[k] || m.name || p.name;
+          if (!map.has(hex)) map.set(hex, { hex, label: lbl, count: 0 });
+        }
+      }
+    }
+    // 2) 统计当前收发帧里的实际 CMD 分布
+    let noCmd = 0;
+    for (const f of dirFrames) {
+      const c = getFrameCmd(f);
+      if (!c) {
+        noCmd++;
+        continue;
+      }
+      const existing = map.get(c.hex);
+      if (existing) {
+        existing.count++;
+        if (!existing.label && c.label) existing.label = c.label;
+      } else {
+        map.set(c.hex, { hex: c.hex, label: c.label, count: 1 });
+      }
+    }
+    return { cmdOptions: Array.from(map.values()), noCmdCount: noCmd };
+  }, [protocols, dirFrames, filter]);
+
   const shown = useMemo(() => {
     const q = frameQuery.trim().toLowerCase();
-    return frames.filter((f) => {
-      if (filter !== "all" && f.dir !== filter) return false;
+    return dirFrames.filter((f) => {
+      const cmd = getFrameCmd(f);
+      if (cmdFilter === "__none__" && cmd) return false;
+      if (cmdFilter !== "all" && cmdFilter !== "__none__" && cmd?.hex !== cmdFilter) return false;
       if (!q) return true;
       const hex = toHex(f.bytes).toLowerCase();
       const ascii = bytesToString(f.bytes).toLowerCase();
       const pName = `${f.protocolName ?? ""} ${f.messageName ?? ""}`.toLowerCase();
+      const cmdStr = cmd ? `0x${cmd.hex} ${cmd.hex} ${cmd.label}`.toLowerCase() : "";
       const sum = summarizeFrame(f).meaning.toLowerCase();
-      return hex.includes(q) || ascii.includes(q) || pName.includes(q) || sum.includes(q) || (!f.crcOk && q.includes("错"));
+      return hex.includes(q) || ascii.includes(q) || pName.includes(q) || cmdStr.includes(q) || sum.includes(q) || (!f.crcOk && q.includes("错"));
     });
-  }, [frames, filter, frameQuery]);
+  }, [dirFrames, cmdFilter, frameQuery]);
 
   const rxFrameCount = useMemo(() => frames.filter((f) => f.dir === "rx").length, [frames]);
   const txFrameCount = useMemo(() => frames.filter((f) => f.dir === "tx").length, [frames]);
@@ -733,6 +816,45 @@ export function TerminalPage() {
         </button>
       </div>
 
+      {/* 按 CMD 命令字筛选栏 */}
+      {(cmdOptions.length > 0 || (dirFrames.length > 0 && noCmdCount > 0)) && (
+        <div className="cmd-filter-bar">
+          <span className="cmd-filter-label">按 CMD 筛选</span>
+          <button
+            type="button"
+            className={cmdFilter === "all" ? "cmd-chip active" : "cmd-chip"}
+            onClick={() => setCmdFilter("all")}
+          >
+            <span>全部命令</span>
+            <span className="cnt">({dirFrames.length})</span>
+          </button>
+          {cmdOptions.map((c) => (
+            <button
+              key={c.hex}
+              type="button"
+              className={cmdFilter === c.hex ? "cmd-chip active" : "cmd-chip"}
+              title={`只看 CMD 0x${c.hex}${c.label ? ` (${c.label})` : ""}`}
+              onClick={() => setCmdFilter((cur) => (cur === c.hex ? "all" : c.hex))}
+            >
+              <span>0x{c.hex}</span>
+              {c.label && <span className="lbl">{c.label}</span>}
+              <span className="cnt">({c.count})</span>
+            </button>
+          ))}
+          {noCmdCount > 0 && (
+            <button
+              type="button"
+              className={cmdFilter === "__none__" ? "cmd-chip active" : "cmd-chip"}
+              style={cmdFilter === "__none__" ? undefined : { background: "var(--bg-muted)", borderColor: "var(--line-2)", color: "var(--t2)" }}
+              onClick={() => setCmdFilter((cur) => (cur === "__none__" ? "all" : "__none__"))}
+            >
+              <span>无CMD</span>
+              <span className="cnt">({noCmdCount})</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* 视图渲染区 */}
       {termViewMode === "stream" ? (
         <div className="stream-console">
@@ -744,6 +866,7 @@ export function TerminalPage() {
           {shown.map((f) => {
             const p = protoById(f.protocolId);
             const { title, meaning } = summarizeFrame(f, p);
+            const cmd = getFrameCmd(f);
             const open = isExpanded(f);
             const showProtoBadge = f.protocolId && f.protocolId !== "raw" && f.matched !== false;
             return (
@@ -757,6 +880,20 @@ export function TerminalPage() {
                 >
                   {showTimestamp && <span className="stream-time">[{f.time}]</span>}
                   <span className={`stream-badge ${f.dir}`}>{f.dir === "rx" ? "收 RX" : "发 TX"}</span>
+                  {cmd && (
+                    <button
+                      type="button"
+                      className={`cmd-chip${cmdFilter === cmd.hex ? " active" : ""}`}
+                      style={{ height: 17, fontSize: 10, padding: "0 5px" }}
+                      title={`点击按 CMD 0x${cmd.hex} 筛选`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setCmdFilter((cur) => (cur === cmd.hex ? "all" : cmd.hex));
+                      }}
+                    >
+                      0x{cmd.hex}
+                    </button>
+                  )}
                   <span
                     style={
                       showProtoBadge
@@ -798,6 +935,7 @@ export function TerminalPage() {
             <span className="c-time">时间</span>
             <span className="c-dir">方向</span>
             <span className="c-no">帧号</span>
+            <span style={{ width: 64, fontSize: 11, color: "var(--t3)", padding: "0 4px" }}>CMD</span>
             <span style={{ width: 130, fontSize: 11, color: "var(--t3)", padding: "0 6px" }}>协议 / 报文</span>
             <span className="c-src">来源</span>
             <span className="c-hex">用途摘要（点击展开详情）</span>
@@ -814,6 +952,7 @@ export function TerminalPage() {
             {shown.map((f) => {
               const p = protoById(f.protocolId);
               const { title, meaning } = summarizeFrame(f, p);
+              const cmd = getFrameCmd(f);
               const open = isExpanded(f);
               return (
                 <div key={f.id}>
@@ -829,6 +968,24 @@ export function TerminalPage() {
                       <DirCell dir={f.dir} />
                     </span>
                     <span className="c-no">#{f.no}</span>
+                    <span style={{ width: 64, padding: "0 4px", flexShrink: 0 }}>
+                      {cmd ? (
+                        <button
+                          type="button"
+                          className={`cmd-chip${cmdFilter === cmd.hex ? " active" : ""}`}
+                          style={{ height: 17, fontSize: 10, padding: "0 5px" }}
+                          title={`点击按 CMD 0x${cmd.hex} 筛选`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setCmdFilter((cur) => (cur === cmd.hex ? "all" : cmd.hex));
+                          }}
+                        >
+                          0x{cmd.hex}
+                        </button>
+                      ) : (
+                        <span style={{ color: "var(--t4)", fontSize: 10 }}>—</span>
+                      )}
+                    </span>
                     <span style={{ width: 130, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: f.protocolId === "raw" ? "var(--t4)" : "var(--accent)", fontSize: 11, padding: "0 6px", fontWeight: 500 }}>
                       {f.protocolId === "raw" ? "原始透传" : title}
                     </span>
@@ -929,6 +1086,22 @@ export function TerminalPage() {
                     <Icon cp={loopingProto ? IC.close : IC.play} size={10} color="#fff" />
                     <span>{loopingProto ? "停止轮询" : "轮询勾选报文"}</span>
                   </button>
+                  {quickCmdOptions.length > 0 && (
+                    <select
+                      className="cell-select"
+                      style={{ height: 22, fontSize: 10, padding: "0 4px", background: "var(--bg-app)", border: "1px solid var(--line-2)", borderRadius: 4, color: "var(--t1)" }}
+                      value={quickCmdFilter}
+                      onChange={(e) => setQuickCmdFilter(e.target.value)}
+                      title="按 CMD 筛选可发送报文"
+                    >
+                      <option value="all">全部 CMD</option>
+                      {quickCmdOptions.map((c) => (
+                        <option key={c.hex} value={c.hex}>
+                          0x{c.hex} {c.label ? `· ${c.label}` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <button
                     className={showAllProtoDirs ? "chip active" : "chip"}
                     style={{ height: 22, fontSize: 10 }}
@@ -973,10 +1146,10 @@ export function TerminalPage() {
             {quickTab === "proto" ? (
               allProtoMsgs.length === 0 ? (
                 <div style={{ padding: "14px 20px", textAlign: "center", color: "var(--t3)", fontSize: 11 }}>
-                  暂无协议报文，可点击「管理协议」新建，或切换到「快捷指令」直接添加常用指令。
+                  暂无匹配的协议报文，可调整 CMD 筛选、点击「管理协议」新建，或切换到「快捷指令」。
                 </div>
               ) : (
-                allProtoMsgs.map(({ key, proto: p, msg: m }, idx) => {
+                allProtoMsgs.map(({ key, proto: p, msg: m, cmdHex }, idx) => {
                   const bytes = getMessageBytes(p, m);
                   const hexStr = toHex(bytes);
                   const isSelected = selectedMsgKeys.includes(key);
@@ -996,7 +1169,12 @@ export function TerminalPage() {
                           else setSelectedMsgKeys(selectedMsgKeys.filter((k) => k !== key));
                         }}
                       />
-                      <span style={{ fontWeight: 600, color: "var(--t1)", width: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11 }} title={`${p.name} · ${m.name}`}>
+                      {cmdHex && (
+                        <span className="cmd-chip" style={{ height: 17, fontSize: 10, padding: "0 5px" }}>
+                          0x{cmdHex}
+                        </span>
+                      )}
+                      <span style={{ fontWeight: 600, color: "var(--t1)", width: 150, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11 }} title={`${p.name} · ${m.name}`}>
                         {p.name} · {m.name}
                       </span>
                       <span className="tag-mini" style={{ fontSize: 9, color: "var(--t3)", width: 82 }}>

@@ -4,6 +4,7 @@ import { getStorageError, getStorageMode } from "../engine/db";
 import { HelpModal } from "./HelpModal";
 import { healthState } from "../engine/health";
 import { Icon, IC } from "./Icon";
+import { extractMessageCmdMeta } from "../engine/codec";
 
 /* ================= 顶栏 ================= */
 
@@ -378,6 +379,7 @@ export function Sidebar() {
 
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [protoDirFilter, setProtoDirFilter] = useState<"all" | "tx" | "rx">("all");
+  const [protoCmdFilter, setProtoCmdFilter] = useState<string>("all");
   const [ctx, setCtx] = useState<Ctx>(null);
   const [dragItem, setDragItem] = useState<{ kind: string; id: string } | null>(null);
   const [overId, setOverId] = useState<string | null>(null);
@@ -488,27 +490,71 @@ export function Sidebar() {
 
         {!isCollapsed("protocols") && (
           <div className="tree-children">
-            {protocols.length > 0 && (
-              <div style={{ display: "flex", gap: 4, padding: "2px 12px 6px 26px" }}>
-                {(
-                  [
-                    ["all", "全部"],
-                    ["tx", "发"],
-                    ["rx", "收"],
-                  ] as const
-                ).map(([k, lbl]) => (
-                  <button
-                    key={k}
-                    type="button"
-                    className={protoDirFilter === k ? "chip active" : "chip"}
-                    style={{ height: 18, fontSize: 9, padding: "0 7px" }}
-                    onClick={() => setProtoDirFilter(k)}
-                  >
-                    {lbl}
-                  </button>
-                ))}
-              </div>
-            )}
+            {protocols.length > 0 && (() => {
+              const allCmdChips: { hex: string; label: string }[] = [];
+              const seen = new Set<string>();
+              for (const pr of protocols) {
+                for (const m of pr.messages) {
+                  const cm = extractMessageCmdMeta(m);
+                  if (!cm) continue;
+                  const keys = cm.allowed.length > 0 ? cm.allowed : cm.primary !== undefined ? [cm.primary] : [];
+                  for (const k of keys) {
+                    const hex = k.toString(16).toUpperCase().padStart(Math.max(2, cm.size * 2), "0");
+                    if (!seen.has(hex)) {
+                      seen.add(hex);
+                      allCmdChips.push({ hex, label: cm.field.enumMap?.[k] || m.name });
+                    }
+                  }
+                }
+              }
+              return (
+                <>
+                  <div style={{ display: "flex", gap: 4, padding: "2px 12px 4px 26px", flexWrap: "wrap" }}>
+                    {(
+                      [
+                        ["all", "全部"],
+                        ["tx", "发"],
+                        ["rx", "收"],
+                      ] as const
+                    ).map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        className={protoDirFilter === k ? "chip active" : "chip"}
+                        style={{ height: 18, fontSize: 9, padding: "0 7px" }}
+                        onClick={() => setProtoDirFilter(k)}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                  {allCmdChips.length > 0 && (
+                    <div style={{ display: "flex", gap: 4, padding: "0 12px 6px 26px", flexWrap: "wrap", alignItems: "center" }}>
+                      <button
+                        type="button"
+                        className={protoCmdFilter === "all" ? "cmd-chip active" : "cmd-chip"}
+                        style={{ height: 16, fontSize: 9, padding: "0 5px" }}
+                        onClick={() => setProtoCmdFilter("all")}
+                      >
+                        全部CMD
+                      </button>
+                      {allCmdChips.map((c) => (
+                        <button
+                          key={c.hex}
+                          type="button"
+                          className={protoCmdFilter === c.hex ? "cmd-chip active" : "cmd-chip"}
+                          style={{ height: 16, fontSize: 9, padding: "0 5px" }}
+                          title={`按 CMD 0x${c.hex} (${c.label}) 筛选协议`}
+                          onClick={() => setProtoCmdFilter((cur) => (cur === c.hex ? "all" : c.hex))}
+                        >
+                          0x{c.hex}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
             {protocols.length === 0 && (
               <div
                 className="tree-empty"
@@ -518,13 +564,22 @@ export function Sidebar() {
               </div>
             )}
             {protocols
-              .filter((pr) =>
-                protoDirFilter === "all"
-                  ? true
-                  : protoDirFilter === "tx"
-                    ? pr.direction !== "rx"
-                    : pr.direction === "rx" || pr.direction === "both" || !pr.direction,
-              )
+              .filter((pr) => {
+                const dirOk =
+                  protoDirFilter === "all"
+                    ? true
+                    : protoDirFilter === "tx"
+                      ? pr.direction !== "rx"
+                      : pr.direction === "rx" || pr.direction === "both" || !pr.direction;
+                if (!dirOk) return false;
+                if (protoCmdFilter === "all") return true;
+                return pr.messages.some((m) => {
+                  const cm = extractMessageCmdMeta(m);
+                  if (!cm) return false;
+                  const keys = cm.allowed.length > 0 ? cm.allowed : cm.primary !== undefined ? [cm.primary] : [];
+                  return keys.some((k) => k.toString(16).toUpperCase().padStart(Math.max(2, cm.size * 2), "0") === protoCmdFilter);
+                });
+              })
               .map((pr) => {
                 const dirTag =
                   pr.direction === "tx"
@@ -532,6 +587,7 @@ export function Sidebar() {
                     : pr.direction === "rx"
                       ? { txt: "收", color: "var(--green)", bg: "var(--bg-green)", border: "#bbf7d0" }
                       : { txt: "收发", color: "var(--t3)", bg: "var(--bg-panel-3)", border: "var(--line-2)" };
+                const firstCmd = pr.messages.map(extractMessageCmdMeta).find((c) => c?.hex);
                 const dirMenu = [
                   { label: "设为「发」(下发协议)", onClick: () => useStore.getState().updateProtocol(pr.id, { direction: "tx" }) },
                   { label: "设为「收」(终端接收解析)", onClick: () => useStore.getState().updateProtocol(pr.id, { direction: "rx" }) },
@@ -565,6 +621,14 @@ export function Sidebar() {
                 >
                   {dirTag.txt}
                 </span>
+                {firstCmd?.hex && (
+                  <span
+                    className="tag-mini"
+                    style={{ fontSize: 9, fontFamily: "var(--font-mono, monospace)", color: "#3730a3", background: "#eef2ff", borderColor: "#c7d2fe", padding: "0 4px", height: 15, flex: "none" }}
+                  >
+                    0x{firstCmd.hex}
+                  </span>
+                )}
                 <span className="label">{pr.name}</span>
                 <span className="tag-mini">{pr.messages[0]?.fields.length ?? 0} 字段</span>
                 <span className="spacer" />

@@ -763,6 +763,58 @@
   gap: 8px;
   flex-wrap: wrap;
 }
+.cmd-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 5px 12px;
+  background: var(--bg-panel-2);
+  border-bottom: 1px solid var(--line-2);
+  font-size: 11px;
+}
+.cmd-filter-label {
+  color: var(--t3);
+  font-size: 10px;
+  font-weight: 600;
+  flex: none;
+}
+.cmd-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid #c7d2fe;
+  background: #eef2ff;
+  color: #3730a3;
+  font-family: var(--font-mono, monospace);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  flex: none;
+  transition: all 0.12s;
+}
+.cmd-chip:hover {
+  border-color: var(--accent);
+  background: #e0e7ff;
+}
+.cmd-chip.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+.cmd-chip .lbl {
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-weight: 500;
+  opacity: 0.9;
+}
+.cmd-chip .cnt {
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-size: 9px;
+  opacity: 0.78;
+}
 .stream-detail-hex {
   font-family: var(--font-mono, monospace);
   font-size: 11px;

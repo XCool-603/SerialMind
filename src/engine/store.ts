@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { appendChecksum, decodeFrame, encodeMessage } from "./codec";
+import { appendChecksum, decodeFrame, encodeMessage, matchBestProtocol } from "./codec";
 import { BINARY_PROTOCOL, CRANE_PROTOCOL, RAW_PROTOCOL, templateById, type PdlProtocol } from "./pdl";
 import { parseHex, stringToBytes } from "./bytes";
 import { initDb } from "./db";
@@ -631,31 +631,16 @@ export const useStore = create<State>((set, get) => {
         splitter = new FrameSplitter(() => host.getProtocol());
         const emit = (frame: number[], warn?: string) => {
           const allProtocols = get().protocols;
-          const activeRaw = get().activeProtocolId === "";
-          const rxFirst = [
-            ...allProtocols.filter((p) => p.direction !== "tx"),
-            ...allProtocols.filter((p) => p.direction === "tx"),
-          ];
-          let activeProto =
-            (!activeRaw ? allProtocols.find((p) => p.id === get().activeProtocolId) : undefined) ??
-            rxFirst[0] ??
-            host.getProtocol();
-          let d = decodeFrame(activeProto, frame);
+          const activeId = get().activeProtocolId;
+          const activeRaw = activeId === "";
+          const best = allProtocols.length > 0 ? matchBestProtocol(allProtocols, frame, "rx", activeId) : null;
+          const activeProto = best?.proto ?? (!activeRaw ? allProtocols.find((p) => p.id === activeId) : undefined) ?? host.getProtocol();
+          const d = best?.decode ?? decodeFrame(activeProto, frame);
+          const multiProtoCmdFail = Boolean(best?.cmdMismatch && allProtocols.length > 1);
+          const isMatched = (activeRaw && (!d.matched || best?.cmdMismatch)) || multiProtoCmdFail ? false : d.matched;
+          const cmdHex = best?.cmdHex;
+          const cmdLabel = isMatched ? best?.cmdLabel : cmdHex ? `未匹配 CMD 0x${cmdHex}` : undefined;
 
-          if ((!d.matched || !d.crcOk) && rxFirst.length > 0) {
-            for (const op of rxFirst) {
-              if (op.id === activeProto.id) continue;
-              const probe = decodeFrame(op, frame);
-              if (probe.matched && probe.crcOk) {
-                activeProto = op;
-                d = probe;
-                break;
-              }
-            }
-          }
-
-          // 若明确处于原始透传且没有任何协议匹配，保持 raw
-          const isMatched = activeRaw && !d.matched ? false : d.matched;
           get().pushFrame({
             dir: "rx",
             source: "device",
@@ -665,10 +650,20 @@ export const useStore = create<State>((set, get) => {
             fields: isMatched ? d.fields : [],
             crcExpected: d.crcExpected,
             crcActual: d.crcActual,
-            banner: warn ?? (isMatched ? (!d.lengthOk ? `长度不符：${d.lengthError}` : undefined) : d.matchError),
+            banner:
+              warn ??
+              (multiProtoCmdFail && cmdHex
+                ? `未匹配到 CMD 0x${cmdHex} 对应的协议`
+                : isMatched
+                  ? !d.lengthOk
+                    ? `长度不符：${d.lengthError}`
+                    : undefined
+                  : d.matchError),
             protocolName: isMatched ? activeProto?.name : activeRaw ? undefined : activeProto?.name,
             protocolId: isMatched ? activeProto?.id : activeRaw ? "raw" : activeProto?.id,
             messageName: isMatched ? d.msg?.name : undefined,
+            cmdHex,
+            cmdLabel,
           });
         };
         const onBytes = (bytes: number[]) => {
@@ -773,36 +768,33 @@ export const useStore = create<State>((set, get) => {
 
     sendBytes: async (bytes, source = "manual") => {
       const allProtocols = get().protocols;
-      const txFirst = [
-        ...allProtocols.filter((p) => p.direction !== "rx"),
-        ...allProtocols.filter((p) => p.direction === "rx"),
-      ];
-      let proto = allProtocols.find((p) => p.id === get().activeProtocolId) ?? txFirst[0] ?? host.getProtocol();
-      let d = decodeFrame(proto, bytes);
-      if ((!d.matched || !d.crcOk) && txFirst.length > 1) {
-        for (const op of txFirst) {
-          if (op.id === proto.id) continue;
-          const probe = decodeFrame(op, bytes);
-          if (probe.matched && probe.crcOk) {
-            proto = op;
-            d = probe;
-            break;
-          }
-        }
-      }
+      const activeId = get().activeProtocolId;
+      const activeRaw = activeId === "";
+      const best = allProtocols.length > 0 ? matchBestProtocol(allProtocols, bytes, "tx", activeId) : null;
+      const proto = best?.proto ?? (!activeRaw ? allProtocols.find((p) => p.id === activeId) : undefined) ?? host.getProtocol();
+      const d = best?.decode ?? decodeFrame(proto, bytes);
+      const multiProtoCmdFail = Boolean(best?.cmdMismatch && allProtocols.length > 1);
+      const isMatched = (activeRaw && (!d.matched || best?.cmdMismatch)) || multiProtoCmdFail ? false : d.matched;
+      const cmdHex = best?.cmdHex;
+      const cmdLabel = isMatched ? best?.cmdLabel : cmdHex ? `未匹配 CMD 0x${cmdHex}` : undefined;
       get().pushFrame({
         dir: "tx",
         source,
         bytes,
         crcOk: d.crcOk,
-        matched: d.matched,
-        fields: d.fields,
+        matched: isMatched,
+        fields: isMatched ? d.fields : [],
         crcExpected: d.crcExpected,
         crcActual: d.crcActual,
-        banner: d.matchError ?? (!d.lengthOk ? `长度不符：${d.lengthError}` : undefined),
-        protocolName: proto?.name,
-        protocolId: proto?.id,
-        messageName: d.matched ? d.msg?.name : undefined,
+        banner:
+          multiProtoCmdFail && cmdHex
+            ? `未匹配到 CMD 0x${cmdHex} 对应的协议`
+            : d.matchError ?? (!d.lengthOk ? `长度不符：${d.lengthError}` : undefined),
+        protocolName: isMatched ? proto?.name : activeRaw ? undefined : proto?.name,
+        protocolId: isMatched ? proto?.id : activeRaw ? "raw" : proto?.id,
+        messageName: isMatched ? d.msg?.name : undefined,
+        cmdHex,
+        cmdLabel,
       });
       const m = await import("./serial");
       if (!m.isOpen()) return;

@@ -10,7 +10,7 @@
     "tauri": "tauri",
     "desktop:dev": "tauri dev",
     "desktop:build": "tauri build",
-    "test": "tsx scripts/test-engine.ts && tsx scripts/test-runner.ts && tsx scripts/test-plc.ts && tsx scripts/test-frame3.ts && tsx scripts/test-leninv.ts && tsx scripts/test-migrate.ts && tsx scripts/test-checksums.ts && tsx scripts/test-byteorder.ts && tsx scripts/test-autostop.ts && tsx scripts/test-controlflow.ts",
+    "test": "tsx scripts/test-engine.ts && tsx scripts/test-runner.ts && tsx scripts/test-plc.ts && tsx scripts/test-frame3.ts && tsx scripts/test-leninv.ts && tsx scripts/test-migrate.ts && tsx scripts/test-checksums.ts && tsx scripts/test-byteorder.ts && tsx scripts/test-autostop.ts && tsx scripts/test-controlflow.ts && tsx scripts/test-cmd-filter.ts",
     "test:engine": "tsx scripts/test-engine.ts",
     "test:runner": "tsx scripts/test-runner.ts",
     "test:plc": "tsx scripts/test-plc.ts",

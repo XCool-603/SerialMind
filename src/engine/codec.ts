@@ -300,43 +300,227 @@ export interface DecodeResult {
   matchError?: string;
 }
 
-export function detectMessage(proto: PdlProtocol, bytes: number[]): PdlMessage {
-  // 1) 按帧头识别
+export interface MsgCmdInfo {
+  field: PdlField;
+  offset: number;
+  size: number;
+  /** 该报文期望的一个或多个命令字值 */
+  allowed: number[];
+  /** 主命令值 */
+  primary?: number;
+  /** 是否单命令固定匹配 */
+  singleFixed: boolean;
+  hex: string;
+  label: string;
+}
+
+/** 判断一个字段是否为命令字 / 功能码 */
+export function isCmdField(f: PdlField): boolean {
+  if (f.type === "crc" || f.auto || f.valueExpr) return false;
+  const nm = f.name.trim();
+  if (/^(cmd|func|code|opcode|command|msg_?id|命令字?|指令码?|功能码)$/i.test(nm)) return true;
+  const ds = (f.desc ?? "").trim();
+  return /^(?:命令字?|指令码?|功能码)\b/i.test(ds) || /[\s(（](?:命令|指令|功能码)/.test(ds);
+}
+
+/** 从一条报文定义中提取命令字（CMD）规格 */
+export function extractMessageCmdMeta(msg: PdlMessage): MsgCmdInfo | null {
+  const f = msg.fields.find(isCmdField);
+  if (!f || f.offset < 0 || f.size <= 0 || f.size > 4) return null;
+  const layout = resolveLayout(msg, Math.max(messageLength(msg), f.offset + f.size));
+  const r = layout.find((l) => l.field.id === f.id);
+  if (!r) return null;
+
+  let primary: number | undefined;
+  let allowed: number[] = [];
+  let singleFixed = false;
+
+  if (f.hex) {
+    const hb = hexToBytes(f.hex);
+    primary = readBigEndian(undoOrder(hb, f.byteOrder ?? "ABCD"), false);
+    allowed = [primary];
+    singleFixed = true;
+  } else if (f.expect !== undefined) {
+    primary = Number(f.expect);
+    allowed = [primary];
+    singleFixed = true;
+  } else {
+    const enumKeys = f.enumMap
+      ? Object.keys(f.enumMap).map(Number).filter((n) => Number.isFinite(n))
+      : [];
+    if (enumKeys.length > 1) {
+      allowed = enumKeys;
+      primary = f.value !== undefined ? Number(f.value) : enumKeys[0];
+      singleFixed = false;
+    } else if (enumKeys.length === 1) {
+      primary = f.value !== undefined ? Number(f.value) : enumKeys[0];
+      allowed = [primary];
+      singleFixed = true;
+    } else if (f.value !== undefined) {
+      primary = Number(f.value);
+      allowed = [primary];
+      singleFixed = true;
+    }
+  }
+
+  const pad = Math.max(2, r.size * 2);
+  const hex = primary !== undefined ? primary.toString(16).toUpperCase().padStart(pad, "0") : "";
+  const enumLabel = primary !== undefined && f.enumMap?.[primary] ? f.enumMap[primary] : "";
+  const label = enumLabel || msg.name || (f.desc ?? "").trim() || (hex ? `CMD ${hex}` : "CMD");
+  return { field: f, offset: r.offset, size: r.size, allowed, primary, singleFixed, hex, label };
+}
+
+function matchPrefixOk(proto: PdlProtocol, msg: PdlMessage, bytes: number[]): boolean {
   const prefix = proto.framing.prefix ? proto.framing.prefix.replace(/\s/g, "") : "";
   if (prefix) {
-    const prefixBytes: number[] = [];
-    for (let i = 0; i < prefix.length; i += 2) prefixBytes.push(parseInt(prefix.slice(i, i + 2), 16));
-    if (bytes.length >= prefixBytes.length && prefixBytes.every((b, i) => bytes[i] === b)) {
-      // 命中帧头，继续用命令字区分报文
+    const pb = hexToBytes(prefix);
+    if (bytes.length >= pb.length && !pb.every((b, i) => bytes[i] === b)) return false;
+  }
+  for (const f of msg.fields) {
+    if (f.offset === 0 && f.hex && !isCmdField(f)) {
+      const hb = hexToBytes(f.hex);
+      if (bytes.length >= hb.length && !hb.every((b, i) => bytes[i] === b)) return false;
     }
   }
+  return true;
+}
 
-  // 2) 定长匹配
-  const exact = proto.messages.filter((m) => messageLength(m) === bytes.length);
-  if (exact.length === 1) return exact[0];
+export function readActualCmd(msg: PdlMessage, bytes: number[]): { value: number; hex: string } | null {
+  const meta = extractMessageCmdMeta(msg);
+  if (!meta || bytes.length < meta.offset + meta.size) return null;
+  const wire = bytes.slice(meta.offset, meta.offset + meta.size);
+  const value = readBigEndian(undoOrder(wire, meta.field.byteOrder ?? "ABCD"), false);
+  const hex = value.toString(16).toUpperCase().padStart(Math.max(2, meta.size * 2), "0");
+  return { value, hex };
+}
 
-  // 3) 命令字匹配
-  const cmdField = proto.messages[0]?.fields.find((f) => f.name === "cmd" || f.name === "func" || f.name === "code");
-  if (cmdField) {
-    const layout = resolveLayout(proto.messages[0], bytes.length);
-    const r = layout.find((l) => l.field.id === cmdField.id);
-    if (r) {
-      const v = readBigEndian(undoOrder(bytes.slice(r.offset, r.offset + r.size), cmdField.byteOrder ?? "ABCD"), false);
-      const hit = proto.messages.find((m) => m.fields.some((f) => (f.name === "cmd" || f.name === "func" || f.name === "code") && Number(f.value) === v));
-      if (hit) return hit;
+export function detectMessage(proto: PdlProtocol, bytes: number[]): PdlMessage {
+  if (!proto.messages.length) return { id: "raw", name: "原始", fields: [] };
+  if (proto.messages.length === 1) return proto.messages[0];
+
+  // 1) 按帧头筛选
+  const headPool = proto.messages.filter((m) => matchPrefixOk(proto, m, bytes));
+  const pool = headPool.length > 0 ? headPool : proto.messages;
+
+  // 2) 优先按 CMD 命令字筛选（先按 CMD 筛选，再在命中的报文中按长度区分，防止同长度报文互相误认）
+  const cmdExactPool: PdlMessage[] = [];
+  const cmdAllowedPool: PdlMessage[] = [];
+  for (const m of pool) {
+    const meta = extractMessageCmdMeta(m);
+    const actual = meta ? readActualCmd(m, bytes) : null;
+    if (!meta || !actual) continue;
+    if (meta.primary !== undefined && actual.value === meta.primary) {
+      cmdExactPool.push(m);
+    } else if (meta.allowed.includes(actual.value)) {
+      cmdAllowedPool.push(m);
     }
   }
+  const afterCmd = cmdExactPool.length > 0 ? cmdExactPool : cmdAllowedPool.length > 0 ? cmdAllowedPool : pool;
 
-  if (exact.length > 1) return exact[0];
+  // 3) 定长匹配
+  const exact = afterCmd.filter((m) => messageLength(m) === bytes.length);
+  if (exact.length >= 1) return exact[0];
 
   // 4) 兜底：长度最接近的
-  return proto.messages
+  return afterCmd
     .slice()
     .sort((a, b) => {
       const la = messageLength(a);
       const lb = messageLength(b);
       return Math.abs((la < 0 ? bytes.length : la) - bytes.length) - Math.abs((lb < 0 ? bytes.length : lb) - bytes.length);
     })[0];
+}
+
+export interface ProtocolMatchResult {
+  proto: PdlProtocol;
+  decode: DecodeResult;
+  score: number;
+  cmdMatched: boolean;
+  cmdMismatch: boolean;
+  cmdHex?: string;
+  cmdLabel?: string;
+}
+
+/**
+ * 在多协议集合中按「CMD 优先 + 帧头 + 校验 + 长度 + 收发方向」筛选最匹配的一条协议。
+ */
+export function matchBestProtocol(
+  protocols: PdlProtocol[],
+  bytes: number[],
+  dir: "rx" | "tx",
+  activeProtocolId?: string,
+): ProtocolMatchResult | null {
+  if (!protocols.length) return null;
+
+  let best: ProtocolMatchResult | null = null;
+  for (const p of protocols) {
+    const d = decodeFrame(p, bytes);
+    const msg = d.msg;
+    const meta = extractMessageCmdMeta(msg);
+    const actual = meta ? readActualCmd(msg, bytes) : null;
+
+    let score = 0;
+    let cmdMatched = false;
+    let cmdMismatch = false;
+    let cmdHex: string | undefined;
+    let cmdLabel: string | undefined;
+
+    if (meta && actual) {
+      cmdHex = actual.hex;
+      const enumLbl = meta.field.enumMap?.[actual.value];
+      cmdLabel = enumLbl || (meta.allowed.includes(actual.value) ? (msg.name || p.name) : `CMD 0x${actual.hex}`);
+
+      if (meta.primary !== undefined && actual.value === meta.primary) {
+        score += 55;
+        cmdMatched = true;
+      } else if (meta.allowed.includes(actual.value)) {
+        score += 40;
+        cmdMatched = true;
+      } else if (meta.allowed.length > 0) {
+        score -= 65;
+        cmdMismatch = true;
+      }
+    }
+
+    const hasFixedNonCmd = msg.fields.some((f) => f.hex && !isCmdField(f)) || Boolean(p.framing.prefix);
+    const nonCmdBad = d.fields.some((f) => !f.ok && !isCmdField(f.field));
+    if (nonCmdBad || !matchPrefixOk(p, msg, bytes)) {
+      score -= 45;
+    } else if (hasFixedNonCmd) {
+      score += 25;
+    }
+
+    const hasCrc = d.fields.some((f) => f.field.type === "crc");
+    if (hasCrc) {
+      score += d.crcOk ? 30 : -15;
+    }
+
+    const expectedLen = messageLength(msg);
+    if (expectedLen > 0) {
+      score += bytes.length === expectedLen && d.lengthOk ? 15 : -25;
+    } else if (d.lengthOk) {
+      score += 10;
+    } else {
+      score -= 20;
+    }
+
+    if (dir === "rx") {
+      if (p.direction === "rx") score += 8;
+      else if (!p.direction || p.direction === "both") score += 4;
+      else score -= 6;
+    } else {
+      if (p.direction === "tx") score += 8;
+      else if (!p.direction || p.direction === "both") score += 4;
+      else score -= 6;
+    }
+
+    if (activeProtocolId && p.id === activeProtocolId) score += 2;
+
+    const cand: ProtocolMatchResult = { proto: p, decode: d, score, cmdMatched, cmdMismatch, cmdHex, cmdLabel };
+    if (!best || cand.score > best.score) best = cand;
+  }
+
+  return best;
 }
 
 export function decodeFrame(proto: PdlProtocol, bytes: number[]): DecodeResult {

@@ -97,6 +97,8 @@ export interface Frame {
   protocolName?: string;
   protocolId?: string;
   messageName?: string;
+  cmdHex?: string;
+  cmdLabel?: string;
 }
 
 /** 纯界面配置：报文字段值与增量规则 */
