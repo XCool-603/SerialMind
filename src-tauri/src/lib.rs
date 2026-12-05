@@ -1,11 +1,15 @@
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
 use serialport::{ClearBuffer, SerialPort, SerialPortType};
 use tauri::{AppHandle, Emitter, State};
@@ -45,6 +49,9 @@ struct LanShared {
     http_running: AtomicBool,
     http_stop: Mutex<Option<Arc<AtomicBool>>>,
     http_port: Mutex<u16>,
+    https_running: AtomicBool,
+    https_stop: Mutex<Option<Arc<AtomicBool>>>,
+    https_port: Mutex<u16>,
     tcp_running: AtomicBool,
     tcp_stop: Mutex<Option<Arc<AtomicBool>>>,
     tcp_port: Mutex<u16>,
@@ -60,6 +67,9 @@ impl Default for LanShared {
             http_running: AtomicBool::new(false),
             http_stop: Mutex::new(None),
             http_port: Mutex::new(8088),
+            https_running: AtomicBool::new(false),
+            https_stop: Mutex::new(None),
+            https_port: Mutex::new(8443),
             tcp_running: AtomicBool::new(false),
             tcp_stop: Mutex::new(None),
             tcp_port: Mutex::new(0),
@@ -129,6 +139,8 @@ struct HttpResp {
 struct LanStatus {
     http_running: bool,
     http_port: u16,
+    https_running: bool,
+    https_port: u16,
     tcp_running: bool,
     tcp_port: u16,
     ips: Vec<String>,
@@ -169,8 +181,10 @@ fn collect_local_ips() -> Vec<String> {
 
 fn build_lan_status(state: &SerialState) -> LanStatus {
     let http_running = state.lan.http_running.load(Ordering::SeqCst);
+    let https_running = state.lan.https_running.load(Ordering::SeqCst);
     let tcp_running = state.lan.tcp_running.load(Ordering::SeqCst);
     let http_port = *state.lan.http_port.lock().unwrap_or_else(|e| e.into_inner());
+    let https_port = *state.lan.https_port.lock().unwrap_or_else(|e| e.into_inner());
     let tcp_port = *state.lan.tcp_port.lock().unwrap_or_else(|e| e.into_inner());
     let port_name = state.port_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let connected = state
@@ -181,6 +195,8 @@ fn build_lan_status(state: &SerialState) -> LanStatus {
     LanStatus {
         http_running,
         http_port,
+        https_running,
+        https_port,
         tcp_running,
         tcp_port,
         ips: collect_local_ips(),
@@ -528,7 +544,118 @@ fn read_asset_bytes(app: &AppHandle, req_path: &str) -> Option<(Vec<u8>, String)
     None
 }
 
-fn send_http_response(stream: &mut TcpStream, status: u16, status_text: &str, content_type: &str, body: &[u8]) {
+fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.push(tag);
+    let len = body.len();
+    if len < 128 {
+        out.push(len as u8);
+    } else if len <= 255 {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
+    let mut inner = Vec::new();
+    for p in parts {
+        inner.extend_from_slice(p);
+    }
+    der_tlv(0x30, &inner)
+}
+
+fn der_set(parts: &[&[u8]]) -> Vec<u8> {
+    let mut inner = Vec::new();
+    for p in parts {
+        inner.extend_from_slice(p);
+    }
+    der_tlv(0x31, &inner)
+}
+
+fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+    let mut inner = Vec::with_capacity(1 + bytes.len());
+    inner.push(0x00);
+    inner.extend_from_slice(bytes);
+    der_tlv(0x03, &inner)
+}
+
+fn build_self_signed_tls_config(ips: &[String]) -> Result<Arc<ServerConfig>, String> {
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+        .map_err(|e| format!("生成 HTTPS 密钥失败：{e:?}"))?;
+    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+        .map_err(|e| format!("解析 HTTPS 密钥失败：{e:?}"))?;
+
+    // OIDs: ecdsa-with-SHA256, id-ecPublicKey, prime256v1, CN, subjectAltName
+    let oid_ecdsa_sha256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+    let oid_ec_pub: &[u8] = &[0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+    let oid_p256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    let oid_cn: &[u8] = &[0x06, 0x03, 0x55, 0x04, 0x03];
+    let oid_san: &[u8] = &[0x06, 0x03, 0x55, 0x1D, 0x11];
+
+    let version_v3 = der_tlv(0xA0, &der_tlv(0x02, &[2]));
+    let serial = der_tlv(0x02, &[0x01, 0x35, 0x79]);
+    let sig_alg = der_seq(&[oid_ecdsa_sha256]);
+
+    let cn_val = der_tlv(0x0C, b"SerialMind LAN");
+    let atv = der_seq(&[oid_cn, &cn_val]);
+    let rdn = der_set(&[&atv]);
+    let name = der_seq(&[&rdn]);
+
+    let t_before = der_tlv(0x17, b"250101000000Z");
+    let t_after = der_tlv(0x17, b"451231235959Z");
+    let validity = der_seq(&[&t_before, &t_after]);
+
+    let spki_alg = der_seq(&[oid_ec_pub, oid_p256]);
+    let spki_key = der_bit_string(kp.public_key().as_ref());
+    let spki = der_seq(&[&spki_alg, &spki_key]);
+
+    // subjectAltName: DNS:localhost + IP:127.0.0.1 + detected LAN IPs
+    let mut san_entries = Vec::new();
+    san_entries.push(der_tlv(0x82, b"localhost"));
+    san_entries.push(der_tlv(0x87, &Ipv4Addr::new(127, 0, 0, 1).octets()));
+    for ip_str in ips {
+        if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+            san_entries.push(der_tlv(0x87, &ip.octets()));
+        }
+    }
+    let mut san_inner = Vec::new();
+    for e in &san_entries {
+        san_inner.extend_from_slice(e);
+    }
+    let san_seq = der_tlv(0x30, &san_inner);
+    let san_ext_val = der_tlv(0x04, &san_seq);
+    let san_ext = der_seq(&[oid_san, &san_ext_val]);
+    let exts_seq = der_seq(&[&san_ext]);
+    let exts_tag = der_tlv(0xA3, &exts_seq);
+
+    let tbs = der_seq(&[&version_v3, &serial, &sig_alg, &name, &validity, &name, &spki, &exts_tag]);
+    let sig = kp
+        .sign(&rng, &tbs)
+        .map_err(|e| format!("签名 HTTPS 证书失败：{e:?}"))?;
+    let sig_bits = der_bit_string(sig.as_ref());
+    let cert_der = der_seq(&[&tbs, &sig_alg, &sig_bits]);
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS 协议配置失败：{e}"))?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec())),
+        )
+        .map_err(|e| format!("构建 TLS 配置失败：{e}"))?;
+    Ok(Arc::new(cfg))
+}
+
+fn send_http_response<W: Write>(stream: &mut W, status: u16, status_text: &str, content_type: &str, body: &[u8]) {
     let head = format!(
         "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
@@ -538,8 +665,7 @@ fn send_http_response(stream: &mut TcpStream, status: u16, status_text: &str, co
     let _ = stream.flush();
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+fn read_http_request<R: Read>(stream: &mut R) -> Option<(String, String, Vec<u8>)> {
     let mut raw = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let mut header_end: Option<usize> = None;
@@ -603,9 +729,9 @@ struct LanWriteBody {
     bytes: Vec<u8>,
 }
 
-fn handle_http_client(
+fn handle_http_stream<S: Read + Write>(
     app: &AppHandle,
-    mut stream: TcpStream,
+    mut stream: S,
     transport: &Arc<Mutex<Option<ActiveTransport>>>,
     alive: &Arc<Mutex<Option<Arc<AtomicBool>>>>,
     port_name: &Arc<Mutex<String>>,
@@ -626,13 +752,18 @@ fn handle_http_client(
             let p_name = port_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let conn = transport.lock().map(|g| g.is_some()).unwrap_or(false);
             let http_port = *lan.http_port.lock().unwrap_or_else(|e| e.into_inner());
+            let https_running = lan.https_running.load(Ordering::SeqCst);
+            let https_port = *lan.https_port.lock().unwrap_or_else(|e| e.into_inner());
             let tcp_port = *lan.tcp_port.lock().unwrap_or_else(|e| e.into_inner());
             let info = serde_json::json!({
                 "ok": true,
+                "app": "SerialMind",
                 "version": env!("CARGO_PKG_VERSION"),
                 "connected": conn,
                 "portName": p_name,
                 "httpPort": http_port,
+                "httpsRunning": https_running,
+                "httpsPort": https_port,
                 "tcpPort": tcp_port,
                 "ips": collect_local_ips(),
             });
@@ -886,10 +1017,17 @@ fn lan_start(
     state: State<'_, SerialState>,
     http_port: Option<u16>,
     tcp_port: Option<u16>,
+    https_port: Option<u16>,
 ) -> Result<LanStatus, String> {
     let hp = http_port.unwrap_or(8088);
+    let sp = https_port.unwrap_or(8443);
     // 先停已有服务，避免端口占用
     if let Ok(mut g) = state.lan.http_stop.lock() {
+        if let Some(flag) = g.take() {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
+    if let Ok(mut g) = state.lan.https_stop.lock() {
         if let Some(flag) = g.take() {
             flag.store(false, Ordering::SeqCst);
         }
@@ -900,6 +1038,7 @@ fn lan_start(
         }
     }
     state.lan.http_running.store(false, Ordering::SeqCst);
+    state.lan.https_running.store(false, Ordering::SeqCst);
     state.lan.tcp_running.store(false, Ordering::SeqCst);
 
     let listener = TcpListener::bind(("0.0.0.0", hp))
@@ -930,7 +1069,8 @@ fn lan_start(
                     let pn_t = pn_c.clone();
                     let lan_t = lan_c.clone();
                     std::thread::spawn(move || {
-                        handle_http_client(&app_t, stream, &tr_t, &al_t, &pn_t, &lan_t);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        handle_http_stream(&app_t, stream, &tr_t, &al_t, &pn_t, &lan_t);
                     });
                 }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
@@ -941,6 +1081,59 @@ fn lan_start(
         }
         lan_c.http_running.store(false, Ordering::SeqCst);
     });
+
+    // 内置 HTTPS 服务：使局域网内浏览器访问 https://<IP>:8443 时处于安全上下文，从而可直接调用 Web Serial 连接本机串口
+    if sp > 0 {
+        let ips = collect_local_ips();
+        let tls_cfg = build_self_signed_tls_config(&ips)?;
+        let tls_listener = TcpListener::bind(("0.0.0.0", sp))
+            .map_err(|e| format!("启动局域网 HTTPS 服务失败（端口 {sp} 可能被占用）：{e}"))?;
+        let _ = tls_listener.set_nonblocking(true);
+
+        let https_flag = Arc::new(AtomicBool::new(true));
+        if let Ok(mut g) = state.lan.https_stop.lock() {
+            *g = Some(https_flag.clone());
+        }
+        if let Ok(mut p) = state.lan.https_port.lock() {
+            *p = sp;
+        }
+        state.lan.https_running.store(true, Ordering::SeqCst);
+
+        let app_s = app.clone();
+        let tr_s = state.transport.clone();
+        let al_s = Arc::new(Mutex::new(None::<Arc<AtomicBool>>));
+        let pn_s = state.port_name.clone();
+        let lan_s = state.lan.clone();
+        std::thread::spawn(move || {
+            while https_flag.load(Ordering::SeqCst) {
+                match tls_listener.accept() {
+                    Ok((stream, _)) => {
+                        let cfg = tls_cfg.clone();
+                        let app_t = app_s.clone();
+                        let tr_t = tr_s.clone();
+                        let al_t = al_s.clone();
+                        let pn_t = pn_s.clone();
+                        let lan_t = lan_s.clone();
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+                            if let Ok(conn) = ServerConnection::new(cfg) {
+                                let tls_stream = StreamOwned::new(conn, stream);
+                                handle_http_stream(&app_t, tls_stream, &tr_t, &al_t, &pn_t, &lan_t);
+                            }
+                        });
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    Err(_) => break,
+                }
+            }
+            lan_s.https_running.store(false, Ordering::SeqCst);
+        });
+    } else if let Ok(mut p) = state.lan.https_port.lock() {
+        *p = 0;
+    }
 
     if let Some(tp) = tcp_port.filter(|&x| x > 0) {
         let tcp_listener = TcpListener::bind(("0.0.0.0", tp))
@@ -1010,12 +1203,18 @@ fn lan_stop(state: State<'_, SerialState>) -> LanStatus {
             flag.store(false, Ordering::SeqCst);
         }
     }
+    if let Ok(mut g) = state.lan.https_stop.lock() {
+        if let Some(flag) = g.take() {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
     if let Ok(mut g) = state.lan.tcp_stop.lock() {
         if let Some(flag) = g.take() {
             flag.store(false, Ordering::SeqCst);
         }
     }
     state.lan.http_running.store(false, Ordering::SeqCst);
+    state.lan.https_running.store(false, Ordering::SeqCst);
     state.lan.tcp_running.store(false, Ordering::SeqCst);
     if let Ok(mut clients) = state.lan.bridge_clients.lock() {
         clients.clear();

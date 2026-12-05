@@ -51,6 +51,7 @@ let opened = false;
 /* ---------------- 模拟串口（无硬件调试/自检用） ---------------- */
 
 export const MOCK_PORT = "__mock__";
+export const WEB_SERIAL_PORT = "__webserial__";
 export const LAN_ATTACH_PORT = "__attach__";
 let mockHandler: DataHandler | null = null;
 
@@ -114,20 +115,40 @@ export function resolveLanApiBase(): string | null {
   return null;
 }
 
-export async function probeLanServer(base: string): Promise<boolean> {
+export interface LanInfo {
+  ok?: boolean;
+  app?: string;
+  version?: string;
+  connected?: boolean;
+  portName?: string;
+  httpPort?: number;
+  httpsRunning?: boolean;
+  httpsPort?: number;
+  tcpPort?: number;
+  ips?: string[];
+}
+
+export async function fetchLanInfo(base: string): Promise<LanInfo | null> {
   try {
     const resp = await fetch(`${base}/api/info`, { signal: AbortSignal.timeout(1200) });
-    if (!resp.ok) return false;
+    if (!resp.ok) return null;
     const ct = resp.headers.get("content-type") ?? "";
-    if (!ct.includes("application/json")) return false;
-    const j = (await resp.json()) as { app?: string };
-    return j?.app === "SerialMind";
+    if (!ct.includes("application/json")) return null;
+    const j = (await resp.json()) as LanInfo;
+    if (j?.app === "SerialMind" || (j?.ok === true && Array.isArray(j?.ips))) {
+      return j;
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-/* ---------------- 局域网 HTTP 串口代理 ---------------- */
+export async function probeLanServer(base: string): Promise<boolean> {
+  return (await fetchLanInfo(base)) !== null;
+}
+
+/* ---------------- 局域网 HTTP 串口代理（可选共享主机端口） ---------------- */
 
 let lanActiveBase: string | null = null;
 let lanActiveAttached = false;
@@ -141,25 +162,6 @@ function stopLanPoll() {
   }
   lanActiveBase = null;
   lanActiveAttached = false;
-}
-
-async function fetchLanPorts(base: string): Promise<PortEntry[]> {
-  try {
-    if (!(await probeLanServer(base))) return [];
-    const resp = await fetch(`${base}/api/serial/ports`, { signal: AbortSignal.timeout(1500) });
-    if (!resp.ok) return [];
-    const ct = resp.headers.get("content-type") ?? "";
-    if (!ct.includes("application/json")) return [];
-    const data = (await resp.json()) as { name: string; detail: string }[];
-    if (!Array.isArray(data)) return [];
-    const list: PortEntry[] = [{ name: LAN_ATTACH_PORT, detail: "局域网共享 · 镜像主机当前打开的串口" }];
-    for (const p of data) {
-      list.push({ name: p.name, detail: `主机串口 · ${p.detail}` });
-    }
-    return list;
-  } catch {
-    return [];
-  }
 }
 
 /* ---------------- 浏览器（Web Serial） ---------------- */
@@ -181,21 +183,10 @@ export async function listPorts(): Promise<PortEntry[]> {
   if (isTauri()) {
     const ports = await tauriInvoke<{ name: string; kind: string; detail: string }[]>("list_ports");
     const list = ports.map((p) => ({ name: p.name, detail: p.detail }));
-    const remoteBase = getLanRemoteBase();
-    if (remoteBase) {
-      const lanPorts = await fetchLanPorts(remoteBase);
-      for (const lp of lanPorts) {
-        if (!list.some((x) => x.name === lp.name)) {
-          list.push(lp);
-        }
-      }
-    }
     return [...list, ...tcpEntries];
   }
 
-  const lanBase = resolveLanApiBase();
-  const lanPorts = lanBase !== null ? await fetchLanPorts(lanBase) : [];
-
+  // 浏览器 / 局域网网页端：始终以客户端本机串口（Web Serial）为主！
   const webList: PortEntry[] = [];
   if (hasWebSerial()) {
     try {
@@ -205,13 +196,19 @@ export async function listPorts(): Promise<PortEntry[]> {
         const info = p.getInfo?.() ?? {};
         const vid = info.usbVendorId?.toString(16).toUpperCase().padStart(4, "0") ?? "----";
         const pid = info.usbProductId?.toString(16).toUpperCase().padStart(4, "0") ?? "----";
-        webList.push({ name: `WebSerial-${i + 1}`, detail: `本机 USB ${vid}:${pid}` });
+        webList.push({ name: `WebSerial-${i + 1}`, detail: `本机已授权 USB ${vid}:${pid}` });
       });
     } catch {
       /* noop */
     }
   }
-  return [...lanPorts, ...webList, ...tcpEntries];
+  webList.push({
+    name: WEB_SERIAL_PORT,
+    detail: hasWebSerial()
+      ? "选择本机 COM 口（浏览器 Web Serial）"
+      : "需使用 https:// 打开本页面以选择本机 COM 口",
+  });
+  return [...webList, ...tcpEntries];
 }
 
 export interface SerialOpts {
@@ -375,23 +372,44 @@ export async function connectSerial(
     return name;
   }
 
-  // 非 Tauri（局域网浏览器 / Web 版）
-  const lanBase = resolveLanApiBase();
-  if (lanBase !== null && (!path.startsWith("WebSerial") || path === LAN_ATTACH_PORT)) {
-    if (await probeLanServer(lanBase)) {
+  // 非 Tauri（局域网浏览器 / Web 版）：仅当明确选择 tcp:// 或主机共享镜像时走远程，其余一律打开客户端本机串口（Web Serial）
+  if (path === LAN_ATTACH_PORT || path.startsWith("tcp://")) {
+    const lanBase = resolveLanApiBase();
+    if (lanBase !== null && (await probeLanServer(lanBase))) {
       if (path.startsWith("tcp://")) saveTcpTarget(path);
       return await connectLanRemote(lanBase, opts, onData, onClosed);
     }
-    if (path === LAN_ATTACH_PORT || path.startsWith("tcp://")) {
-      throw new Error("未检测到内置局域网服务（请用 SerialMind 桌面端开启局域网服务后再连接）");
-    }
+    throw new Error("未检测到内置局域网服务，无法发起远程 TCP/共享串口连接");
   }
 
   if (!hasWebSerial()) {
-    throw new Error("当前浏览器环境不支持 Web Serial，请连接桌面主机「局域网共享串口」或选择模拟设备");
+    if (typeof window !== "undefined" && !window.isSecureContext) {
+      const info = await fetchLanInfo("");
+      const httpsPort = info?.httpsRunning && info.httpsPort ? info.httpsPort : 8443;
+      const httpsUrl = `https://${window.location.hostname}:${httpsPort}`;
+      throw new Error(
+        `浏览器安全限制：当前 HTTP 地址无法读取本机串口，请改用 HTTPS 地址打开：${httpsUrl}（点「高级 → 继续前往」后即可选本机 COM 口）`,
+      );
+    }
+    throw new Error("当前浏览器不支持 Web Serial（请使用最新版 Chrome / Edge 打开，或使用 SerialMind 桌面端）");
   }
-  const nav = navigator as unknown as { serial: { requestPort: () => Promise<SerialLike> } };
-  webPort = await nav.serial.requestPort();
+
+  const nav = navigator as unknown as {
+    serial: {
+      getPorts: () => Promise<(SerialLike & EventTarget)[]>;
+      requestPort: () => Promise<SerialLike & EventTarget>;
+    };
+  };
+  let chosen: (SerialLike & EventTarget) | undefined;
+  const m = path.match(/^WebSerial-(\d+)$/);
+  if (m) {
+    const granted = await nav.serial.getPorts();
+    chosen = granted[Number(m[1]) - 1];
+  }
+  if (!chosen) {
+    chosen = await nav.serial.requestPort();
+  }
+  webPort = chosen;
   await webPort.open({
     baudRate: opts.baud,
     dataBits: opts.dataBits ?? 8,
@@ -400,10 +418,22 @@ export async function connectSerial(
     flowControl: opts.flowControl ?? "none",
     bufferSize: 65536,
   });
+  const onDisconnect = () => {
+    keepReading = false;
+    opened = false;
+    webPort = null;
+    onClosed?.();
+  };
+  chosen.addEventListener?.("disconnect", onDisconnect, { once: true });
   keepReading = true;
   opened = true;
   void webReadLoop(onData);
-  return "Web Serial";
+  const info = webPort.getInfo?.() ?? {};
+  const label =
+    info.usbVendorId !== undefined
+      ? `本机串口 (USB ${info.usbVendorId.toString(16).toUpperCase().padStart(4, "0")}:${(info.usbProductId ?? 0).toString(16).toUpperCase().padStart(4, "0")})`
+      : "本机串口 (Web Serial)";
+  return label;
 }
 
 async function webReadLoop(onData: DataHandler) {

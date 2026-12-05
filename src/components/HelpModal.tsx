@@ -166,7 +166,7 @@ export function HelpModal({ onClose }: { onClose: () => void }) {
                 <br />• <b>收 / 发两大分类</b>：协议可标记为 <code style={CODE_STYLE}>发 · 主动下发</code>（侧栏筛选 + 快捷下发列表优先展示）或 <code style={CODE_STYLE}>收 · 接收解析</code>（终端收包自动优先匹配解释含义）；AI 导入多协议说明书时也会按流向自动分类。
                 <br />• <b>终端先看用途，点开看详情</b>：终端行默认只展示 <code style={CODE_STYLE}>[协议·报文名] 核心字段=值</code> 的一句话语义摘要，快速掌握「这一帧是干嘛的」；点击任意一帧即可原地展开完整 HEX、ASCII 与全部字段逐项明细。
                 <br />• <b>导入 / 导出 (.json)</b>：点顶栏 <code style={CODE_STYLE}>导入导出</code>（或工作区下拉菜单、协议页工具栏），可将单个协议、当前工作区或全部工作区导出为 <code style={CODE_STYLE}>.json</code> 文件，支持粘贴/选文件预览后选择「合并新增」或「覆盖替换」导入。
-                <br />• <b>局域网共享与 TCP 串口</b>：点顶栏 <code style={CODE_STYLE}>局域网</code>，桌面端主机可一键启动 HTTP 网页服务（<code style={CODE_STYLE}>:8088</code>）和 TCP 透传网关（<code style={CODE_STYLE}>:9000</code>），同事在浏览器打开 <code style={CODE_STYLE}>http://主机IP:8088</code> 即可免安装浏览工作区并远程读写主机串口；同时支持 <code style={CODE_STYLE}>tcp://IP:端口</code> 直连串口服务器以及跨主机一键拉取/推送工作区。
+                <br />• <b>局域网协同与本机串口</b>：点顶栏 <code style={CODE_STYLE}>局域网</code>，桌面主机一键同时开启内置 <code style={CODE_STYLE}>HTTPS :8443</code> 与 HTTP <code style={CODE_STYLE}>:8088</code>；同事用 Chrome/Edge 访问 <code style={CODE_STYLE}>https://主机IP:8443</code>（点击继续前往）即可直连<b>自己电脑上的本地 COM 口</b>（Web Serial），并自动同步/推送协议和用例；也支持桌面端间拉取配置及 <code style={CODE_STYLE}>tcp://IP:端口</code> 串口服务器直连。
                 <br />• <b>发送历史回溯</b>：在底部发送框按键盘 <code style={CODE_STYLE}>↑ / ↓</code> 可切换最近发送过的 20 条指令/报文，也可点 <code style={CODE_STYLE}>历史 ▾</code> 鼠标选取。
                 <br />• <b>一键存为快捷指令</b>：输入框有内容时右侧会出现 <code style={CODE_STYLE}>+ 存快捷</code>，点一下即收入下方抽屉，支持勾选多条定时间隔轮询。
                 <br />• <b>日志过滤</b>：工具栏搜索框支持按 HEX 字节、ASCII 文本、所属协议名或「错」（筛选校验失败帧）实时过滤。

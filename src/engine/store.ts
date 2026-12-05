@@ -683,9 +683,14 @@ export const useStore = create<State>((set, get) => {
       try {
         const m = await import("./serial");
         const ports = await m.listPorts();
+        const realCount = ports.filter((p) => p.name !== m.WEB_SERIAL_PORT).length;
         set({
           availablePorts: ports,
-          serialMsg: ports.length ? `发现 ${ports.length} 个串口：${ports.map((p) => p.name).join(" / ")}` : "未发现可用串口",
+          serialMsg: m.isTauri()
+            ? (realCount ? `发现 ${realCount} 个串口：${ports.map((p) => p.name).join(" / ")}` : "未发现可用串口")
+            : m.hasWebSerial()
+              ? (realCount ? `本机已授权 ${realCount} 个串口，点「打开串口」选择本机 COM 口` : "点「打开串口」从浏览器选择本机 COM 口")
+              : "当前为非 HTTPS 局域网网页，点「局域网」或切换 https:// 地址以启用本机串口",
         });
       } catch (e) {
         set({ serialMsg: `枚举串口失败：${(e as Error).message}` });

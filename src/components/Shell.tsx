@@ -163,7 +163,14 @@ export function TopBar() {
             <option value={connection.port}>{connection.port} (上次)</option>
           )}
           {availablePorts.map((p) => (
-            <option key={p.name} value={p.name}>{p.name === "__attach__" ? "局域网共享串口" : p.name} {p.detail ? `(${p.detail})` : ""}</option>
+            <option key={p.name} value={p.name}>
+              {p.name === "__webserial__"
+                ? "本机串口 (浏览器选 COM)"
+                : p.name === "__attach__"
+                  ? "远程主机共享串口"
+                  : p.name}{" "}
+              {p.detail ? `(${p.detail})` : ""}
+            </option>
           ))}
           <option value="__mock__">模拟设备 (回环测试)</option>
           <option value="__lan_config__">+ 局域网 / TCP 连接…</option>
@@ -848,7 +855,14 @@ export function StatusBar() {
     <footer className="statusbar">
       <span className={connection.connected ? "dot on" : "dot off"} />
       <span>
-        {connection.port === "__mock__" ? "模拟设备" : connection.port || "未选择串口"} {connection.connected ? "已连接" : "未连接"}
+        {connection.port === "__mock__"
+          ? "模拟设备"
+          : connection.port === "__webserial__"
+            ? "本机串口"
+            : connection.port === "__attach__"
+              ? "远程主机串口"
+              : connection.port || "未选择串口"}{" "}
+        {connection.connected ? "已连接" : "未连接"}
         {connection.port ? ` · ${connection.baud} ${connection.frame}` : ""}
       </span>
       <span>·</span>
