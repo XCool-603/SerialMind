@@ -202,10 +202,9 @@ function FieldValueInput({
       value={focused ? draft : formatted}
       title={field.valueFormat === "hex" ? "十六进制填写（移出或回车生效）" : "十进制、0x十六进制或字节串（移出或回车生效）"}
       placeholder={field.valueFormat === "hex" ? "0A" : "0 / 0x1F / DE 21"}
-      onFocus={(e) => {
+      onFocus={() => {
         setFocused(true);
         setDraft(formatted);
-        e.currentTarget.select();
       }}
       onChange={(e) => {
         setDraft(e.target.value);
@@ -255,6 +254,7 @@ export function ProtocolPage() {
   const [builderSample, setBuilderSample] = useState("");
   const [builderSplit, setBuilderSplit] = useState("");
   const [dragFieldId, setDragFieldId] = useState<string | null>(null);
+  const [dragReadyId, setDragReadyId] = useState<string | null>(null);
   const [overFieldId, setOverFieldId] = useState<string | null>(null);
   const [enumEditor, setEnumEditor] = useState<EnumEditorState | null>(null);
   const [multiOpenId, setMultiOpenId] = useState<string>("");
@@ -864,7 +864,8 @@ export function ProtocolPage() {
               <div
                 key={f.id}
                 className={`pdl-tr${f.id === selectedId ? " selected" : ""}${overFieldId === f.id ? " drag-over" : ""}`}
-                draggable
+                draggable={dragReadyId === f.id}
+                onMouseUp={() => setDragReadyId(null)}
                 onDragStart={(e) => {
                   e.stopPropagation();
                   setDragFieldId(f.id);
@@ -886,14 +887,22 @@ export function ProtocolPage() {
                   if (dragFieldId && dragFieldId !== f.id) moveFieldTo(dragFieldId, f.id);
                   setDragFieldId(null);
                   setOverFieldId(null);
+                  setDragReadyId(null);
                 }}
                 onDragEnd={() => {
                   setDragFieldId(null);
                   setOverFieldId(null);
+                  setDragReadyId(null);
                 }}
-                onClick={() => setSelectedId(f.id)}
+                onClick={() => {
+                  if (!window.getSelection()?.toString()) setSelectedId(f.id);
+                }}
               >
-                <span className="drag-handle" title="拖动调整顺序">
+                <span
+                  className="drag-handle"
+                  title="按住此处拖动调整顺序"
+                  onMouseDown={() => setDragReadyId(f.id)}
+                >
                   <span className="grip">⠿</span>
                 </span>
                 <span className="pdl-cell c-off">{f.offset < 0 ? "—" : f.offset}</span>

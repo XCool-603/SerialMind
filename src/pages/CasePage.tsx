@@ -34,10 +34,9 @@ function NumInput({
       style={style}
       placeholder={placeholder}
       value={focused ? draft : String(value)}
-      onFocus={(e) => {
+      onFocus={() => {
         setFocused(true);
         setDraft(String(value));
-        e.currentTarget.select();
       }}
       onChange={(e) => {
         setDraft(e.target.value);

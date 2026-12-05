@@ -36,6 +36,20 @@ export default function App() {
     }
   }, [activeView]);
 
+  // 防止焦点不在输入框/可复制日志区时按 Ctrl+A 把整个应用 UI 全选高亮
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "a") return;
+      const el = document.activeElement as HTMLElement | null;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.(".stream-console, .term-list, .modal-body, .insp-card")) return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   return (
     <div className="app">
       <TopBar />

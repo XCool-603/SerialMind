@@ -877,6 +877,7 @@ export function TerminalPage() {
                 <div
                   className={`stream-line ${f.dir}${f.id === selectedFrameId ? " selected" : ""}${open ? " expanded" : ""}`}
                   onClick={() => {
+                    if (window.getSelection()?.toString()) return;
                     selectFrame(f.id);
                     toggleExpand(f.id);
                   }}
@@ -962,6 +963,7 @@ export function TerminalPage() {
                   <div
                     className={`msg-row${f.id === selectedFrameId ? " selected" : ""}${!f.crcOk && f.matched !== false ? " error" : ""}`}
                     onClick={() => {
+                      if (window.getSelection()?.toString()) return;
                       selectFrame(f.id);
                       toggleExpand(f.id);
                     }}

@@ -691,8 +691,8 @@
 }
 .quick-preset-banner {
   padding: 12px 16px;
-  background: linear-gradient(135deg, rgba(30, 58, 102, 0.4) 0%, rgba(13, 22, 38, 0.6) 100%);
-  border: 1px solid rgba(88, 166, 255, 0.3);
+  background: linear-gradient(135deg, #eff6ff 0%, #f5f3ff 100%);
+  border: 1px solid #c7d2fe;
   border-radius: 8px;
   margin-bottom: 14px;
   display: flex;
@@ -703,7 +703,7 @@
 .quick-preset-banner .title {
   font-size: 13px;
   font-weight: 600;
-  color: #fff;
+  color: var(--t1);
   margin-bottom: 3px;
 }
 .quick-preset-banner .desc {

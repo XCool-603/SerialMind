@@ -221,7 +221,7 @@
   align-items: center;
   gap: 8px;
   padding: 9px 12px;
-  border-bottom: 1px solid rgba(36, 48, 64, 0.6);
+  border-bottom: 1px solid var(--line-3);
   font-size: 11px;
 }
 .selfcheck-row:last-child {

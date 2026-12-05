@@ -96,6 +96,8 @@
   overflow-y: auto;
   min-height: 0;
   padding-bottom: 4px;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .msg-row {
@@ -478,6 +480,12 @@
   border: 1px solid var(--line-2);
   border-radius: 6px;
   padding: 0 8px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.send-input-row:focus-within {
+  border-color: var(--accent);
+  background: var(--bg-app);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
 }
 .send-mode {
   height: 20px;
@@ -568,16 +576,23 @@
   color: var(--t1);
   word-break: break-all;
   line-height: 1.5;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
 }
 .insp-meta {
   padding: 0 10px 8px;
   font-size: 9px;
   color: var(--t4);
+  user-select: text;
+  -webkit-user-select: text;
 }
 .insp-fields {
   display: flex;
   flex-direction: column;
   padding: 4px 0;
+  user-select: text;
+  -webkit-user-select: text;
 }
 .insp-field {
   display: flex;
@@ -654,7 +669,7 @@
 
 /* 不符合协议：琥珀色提示，不是红色错误 */
 .err-banner.warn-only {
-  background: rgba(40, 32, 16, 0.7);
+  background: var(--bg-amber);
   border-left-color: var(--amber);
 }
 .err-banner.warn-only .title {
@@ -753,6 +768,8 @@
   gap: 6px;
   font-family: var(--font-sans, system-ui, sans-serif);
   font-size: 11px;
+  user-select: text;
+  -webkit-user-select: text;
 }
 .stream-detail.rx {
   border-left-color: var(--green);
@@ -824,6 +841,9 @@
   border-radius: 4px;
   padding: 4px 8px;
   word-break: break-all;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
 }
 .stream-detail-grid {
   display: flex;

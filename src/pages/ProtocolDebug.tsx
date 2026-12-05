@@ -33,10 +33,9 @@ function DebugFieldInput({
       className={className}
       value={focused ? draft : value}
       title={title}
-      onFocus={(e) => {
+      onFocus={() => {
         setFocused(true);
         setDraft(value);
-        e.currentTarget.select();
       }}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={() => {

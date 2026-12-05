@@ -50,7 +50,9 @@
   padding: 0 12px;
   font-size: 11px;
   color: var(--t2);
-  border-bottom: 1px solid rgba(30, 42, 56, 0.45);
+  border-bottom: 1px solid var(--line-3);
+  user-select: text;
+  -webkit-user-select: text;
 }
 .dt tr:hover td {
   background: var(--bg-panel-3);
