@@ -1,6 +1,6 @@
 [package]
 name = "serialmind"
-version = "0.1.0"
+version = "0.3.0"
 description = "SerialMind — 跨平台智能串口调试工作台"
 authors = ["SerialMind"]
 edition = "2021"

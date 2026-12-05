@@ -92,7 +92,7 @@ npm run desktop:build
 
 打包成功后产物位于：
 - 绿色免安装主程序：`src-tauri/target/release/serialmind.exe`
-- Windows NSIS 安装包：`src-tauri/target/release/bundle/nsis/SerialMind_0.1.0_x64-setup.exe`
+- Windows NSIS 安装包：`src-tauri/target/release/bundle/nsis/SerialMind_0.3.0_x64-setup.exe`
 
 ---
 
