@@ -26,6 +26,13 @@ import type {
   ViewMode,
 } from "./types";
 import type { DialogState } from "./dialog";
+import {
+  applyImportBundle,
+  buildExportBundle,
+  parseImportPayload,
+  type ExportScope,
+  type ImportMode,
+} from "./exchange";
 
 export type {
   CaseItem,
@@ -293,6 +300,23 @@ interface State {
   setLoopIntervalMs: (ms: number) => void;
   toggleLoopQuickSend: () => void;
   currentLoopIndex: number;
+
+  // 导入导出与局域网协同
+  importExportModalOpen: boolean;
+  importExportScope: ExportScope;
+  importExportProtocolId: string;
+  openImportExportModal: (scope?: ExportScope, protocolId?: string) => void;
+  closeImportExportModal: () => void;
+  lanModalOpen: boolean;
+  setLanModalOpen: (v: boolean) => void;
+  exportBundleJson: (scope: ExportScope, protocolId?: string) => string;
+  importBundleJson: (
+    raw: string,
+    opts?: { mode?: ImportMode; mergeIntoActiveProduct?: boolean },
+  ) => { ok: true; message: string } | { ok: false; error: string };
+  syncWorkspaceToLan: () => Promise<void>;
+  pullWorkspaceFromLan: (baseUrl: string, mode?: ImportMode) => Promise<{ ok: boolean; message: string }>;
+  pushWorkspaceToRemoteLan: (baseUrl: string) => Promise<{ ok: boolean; message: string }>;
 }
 
 const DEFAULT_QUICK_SENDS: QuickSendItem[] = [
@@ -354,10 +378,14 @@ export const useStore = create<State>((set, get) => {
         cases: all.flatMap((b) => b.cases),
         suites: all.flatMap((b) => b.suites),
         rules: all.flatMap((b) => b.rules),
-      }).catch((e: Error) => {
-        console.warn("[db] 保存失败", e);
-        set({ serialMsg: `保存失败：${e?.message ?? "未知"}` });
-      });
+      })
+        .then(() => {
+          void get().syncWorkspaceToLan();
+        })
+        .catch((e: Error) => {
+          console.warn("[db] 保存失败", e);
+          set({ serialMsg: `保存失败：${e?.message ?? "未知"}` });
+        });
     }, 350);
   };
 
@@ -485,6 +513,19 @@ export const useStore = create<State>((set, get) => {
     openDialog: (d) => set({ dialog: d }),
     closeDialog: () => set({ dialog: null }),
 
+    importExportModalOpen: false,
+    importExportScope: "product",
+    importExportProtocolId: "",
+    openImportExportModal: (scope = "product", protocolId) =>
+      set((s) => ({
+        importExportModalOpen: true,
+        importExportScope: scope,
+        importExportProtocolId: protocolId ?? s.activeProtocolId,
+      })),
+    closeImportExportModal: () => set({ importExportModalOpen: false }),
+    lanModalOpen: false,
+    setLanModalOpen: (v) => set({ lanModalOpen: v }),
+
     aiOpen: typeof window !== "undefined" && new URLSearchParams(window.location.search).get("ai") === "1",
     toggleAi: () => set((s) => ({ aiOpen: !s.aiOpen })),
     applyDraft: (p) => {
@@ -524,92 +565,115 @@ export const useStore = create<State>((set, get) => {
             activeSuiteId: buckets[defId].suites[0]?.id ?? "",
             serialMsg: "就绪 —— 可直接串口调试、新建协议或用例",
           });
-          return;
-        }
-        const w = loadWorkspace();
-        let products = w.products;
+        } else {
+          const w = loadWorkspace();
+          let products = w.products;
 
-        // 兼容扁平结构（协议 / 用例直接挂在工作空间）
-        const protocols: PdlProtocol[] = w.protocols.map((p) => {
-          try {
-            return { ...(JSON.parse(p.pdlJson) as PdlProtocol), productId: p.productId, subProductId: p.subProductId, version: p.version, name: p.name };
-          } catch {
-            return { ...CRANE_PROTOCOL, id: p.id, name: p.name, version: p.version, productId: p.productId, subProductId: p.subProductId };
-          }
-        });
-
-        if (!products.length) {
-          const defId = uuid();
-          products = [{ id: defId, name: "默认工作区" }];
-          const fixedProtos = protocols.map((p) => ({ ...p, productId: p.productId || defId }));
-          const fixedCases = w.cases.map((c) => ({ ...c, productId: c.productId || defId }));
-          buckets[defId] = {
-            subProducts: w.subProducts,
-            roles: w.roles,
-            protocols: fixedProtos,
-            rules: w.rules,
-            cases: fixedCases,
-            suites: w.suites,
-          };
-          set({
-            dbStatus: "ready",
-            products,
-            activeProductId: defId,
-            protocols: fixedProtos,
-            activeProtocolId: fixedProtos[0]?.id ?? "",
-            subProducts: w.subProducts,
-            activeSubProductId: w.subProducts[0]?.id ?? "",
-            roles: w.roles,
-            activeRoleId: w.roles[0]?.id ?? "",
-            cases: fixedCases,
-            activeCaseId: fixedCases[0]?.id ?? "",
-            suites: w.suites,
-            activeSuiteId: w.suites[0]?.id ?? "",
-            runs: loadRuns(200),
-            serialMsg: `已载入：${fixedProtos.length} 协议 · ${fixedCases.length} 用例`,
+          // 兼容扁平结构（协议 / 用例直接挂在工作空间）
+          const protocols: PdlProtocol[] = w.protocols.map((p) => {
+            try {
+              return { ...(JSON.parse(p.pdlJson) as PdlProtocol), productId: p.productId, subProductId: p.subProductId, version: p.version, name: p.name };
+            } catch {
+              return { ...CRANE_PROTOCOL, id: p.id, name: p.name, version: p.version, productId: p.productId, subProductId: p.subProductId };
+            }
           });
-          return;
+
+          if (!products.length) {
+            const defId = uuid();
+            products = [{ id: defId, name: "默认工作区" }];
+            const fixedProtos = protocols.map((p) => ({ ...p, productId: p.productId || defId }));
+            const fixedCases = w.cases.map((c) => ({ ...c, productId: c.productId || defId }));
+            buckets[defId] = {
+              subProducts: w.subProducts,
+              roles: w.roles,
+              protocols: fixedProtos,
+              rules: w.rules,
+              cases: fixedCases,
+              suites: w.suites,
+            };
+            set({
+              dbStatus: "ready",
+              products,
+              activeProductId: defId,
+              protocols: fixedProtos,
+              activeProtocolId: fixedProtos[0]?.id ?? "",
+              subProducts: w.subProducts,
+              activeSubProductId: w.subProducts[0]?.id ?? "",
+              roles: w.roles,
+              activeRoleId: w.roles[0]?.id ?? "",
+              cases: fixedCases,
+              activeCaseId: fixedCases[0]?.id ?? "",
+              suites: w.suites,
+              activeSuiteId: w.suites[0]?.id ?? "",
+              runs: loadRuns(200),
+              serialMsg: `已载入：${fixedProtos.length} 协议 · ${fixedCases.length} 用例`,
+            });
+          } else {
+            const activeProductId = products[0].id;
+            for (const p of products) {
+              const isFirst = p.id === activeProductId;
+              buckets[p.id] = {
+                subProducts: w.subProducts.filter((x) => x.productId === p.id),
+                roles: w.roles.filter((r) => w.subProducts.some((sp) => sp.id === r.subProductId && sp.productId === p.id)),
+                protocols: protocols.filter((x) => (x.productId || activeProductId) === p.id),
+                rules: w.rules.filter((r) => w.subProducts.some((sp) => sp.id === r.subProductId && sp.productId === p.id)),
+                cases: w.cases.filter((c) => {
+                  if (c.productId) return c.productId === p.id;
+                  const spHit = w.subProducts.find((sp) => sp.id === c.subProductId);
+                  return spHit ? spHit.productId === p.id : isFirst;
+                }),
+                suites: w.suites.filter((s) => s.productId === p.id),
+              };
+            }
+            const b = buckets[activeProductId];
+            const sp = b.subProducts[0];
+            set({
+              dbStatus: "ready",
+              products,
+              activeProductId,
+              subProducts: b.subProducts,
+              activeSubProductId: sp?.id ?? "",
+              roles: b.roles,
+              activeRoleId: b.roles[0]?.id ?? "",
+              protocols: b.protocols,
+              activeProtocolId:
+                b.protocols.find((p) => p.id === sp?.protocolId)?.id ??
+                b.protocols.find((p) => p.subProductId === sp?.id)?.id ??
+                b.protocols[0]?.id ??
+                "",
+              rules: b.rules,
+              cases: b.cases,
+              suites: b.suites,
+              activeCaseId: b.cases[0]?.id ?? "",
+              activeSuiteId: b.suites[0]?.id ?? "",
+              runs: loadRuns(200),
+              serialMsg: `已载入：${b.protocols.length} 协议 · ${b.cases.length} 用例`,
+            });
+          }
         }
-        const activeProductId = products[0].id;
-        for (const p of products) {
-          const isFirst = p.id === activeProductId;
-          buckets[p.id] = {
-            subProducts: w.subProducts.filter((x) => x.productId === p.id),
-            roles: w.roles.filter((r) => w.subProducts.some((sp) => sp.id === r.subProductId && sp.productId === p.id)),
-            protocols: protocols.filter((x) => (x.productId || activeProductId) === p.id),
-            rules: w.rules.filter((r) => w.subProducts.some((sp) => sp.id === r.subProductId && sp.productId === p.id)),
-            cases: w.cases.filter((c) => {
-              if (c.productId) return c.productId === p.id;
-              const spHit = w.subProducts.find((sp) => sp.id === c.subProductId);
-              return spHit ? spHit.productId === p.id : isFirst;
-            }),
-            suites: w.suites.filter((s) => s.productId === p.id),
-          };
-        }
-        const b = buckets[activeProductId];
-        const sp = b.subProducts[0];
-        set({
-          dbStatus: "ready",
-          products,
-          activeProductId,
-          subProducts: b.subProducts,
-          activeSubProductId: sp?.id ?? "",
-          roles: b.roles,
-          activeRoleId: b.roles[0]?.id ?? "",
-          protocols: b.protocols,
-          activeProtocolId:
-            b.protocols.find((p) => p.id === sp?.protocolId)?.id ??
-            b.protocols.find((p) => p.subProductId === sp?.id)?.id ??
-            b.protocols[0]?.id ??
-            "",
-          rules: b.rules,
-          cases: b.cases,
-          suites: b.suites,
-          activeCaseId: b.cases[0]?.id ?? "",
-          activeSuiteId: b.suites[0]?.id ?? "",
-          runs: loadRuns(200),
-          serialMsg: `已载入：${b.protocols.length} 协议 · ${b.cases.length} 用例`,
-        });
+
+        // 局域网初始化联动：桌面端推送快照 + 监听更新；浏览器客户端若本地无数据则自动拉取主机工作区
+        void (async () => {
+          const { isTauri, probeLanServer } = await import("./serial");
+          if (isTauri()) {
+            await get().syncWorkspaceToLan();
+            const { listen } = await import("@tauri-apps/api/event");
+            await listen<string>("lan://workspace-updated", (e) => {
+              if (typeof e.payload !== "string" || !e.payload.trim()) return;
+              const cur = get().exportBundleJson("all");
+              if (e.payload === cur) return;
+              const res = get().importBundleJson(e.payload, { mode: "replace" });
+              if (res.ok) {
+                set({ serialMsg: `局域网同步：${res.message}` });
+              }
+            });
+          } else if (await probeLanServer("")) {
+            const s = get();
+            if (s.protocols.length === 0 && s.cases.length === 0) {
+              await get().pullWorkspaceFromLan("", "replace");
+            }
+          }
+        })().catch(() => {});
       } catch (e) {
         set({ dbStatus: "error", serialMsg: `数据库初始化失败：${(e as Error).message}` });
       }
@@ -1585,6 +1649,156 @@ export const useStore = create<State>((set, get) => {
   clearAcceptanceHistory: () => {
     clearHistory();
     set({ health: null, history: [] });
+  },
+
+  exportBundleJson: (scope, protocolId) => {
+    const s = get();
+    buckets[s.activeProductId] = {
+      subProducts: s.subProducts,
+      roles: s.roles,
+      protocols: s.protocols,
+      rules: s.rules,
+      cases: s.cases,
+      suites: s.suites,
+    };
+    const bundle = buildExportBundle({
+      scope,
+      products: s.products,
+      buckets,
+      activeProductId: s.activeProductId,
+      protocolId: protocolId ?? s.activeProtocolId,
+      quickSends: s.quickSends,
+    });
+    return JSON.stringify(bundle, null, 2);
+  },
+
+  importBundleJson: (raw, opts) => {
+    const parsed = parseImportPayload(raw);
+    if (!parsed.ok) return { ok: false, error: parsed.error };
+    const s = get();
+    buckets[s.activeProductId] = {
+      subProducts: s.subProducts,
+      roles: s.roles,
+      protocols: s.protocols,
+      rules: s.rules,
+      cases: s.cases,
+      suites: s.suites,
+    };
+    const applied = applyImportBundle({
+      products: s.products,
+      buckets,
+      activeProductId: s.activeProductId,
+      bundle: parsed.bundle,
+      mode: opts?.mode ?? "merge",
+      mergeIntoActiveProduct: opts?.mergeIntoActiveProduct ?? false,
+      makeId: uuid,
+    });
+    for (const k of Object.keys(buckets)) delete buckets[k];
+    for (const [k, v] of Object.entries(applied.buckets)) buckets[k] = v;
+
+    const nextPid = applied.nextActiveProductId;
+    const b = buckets[nextPid] ?? emptyBucket();
+    const sp = b.subProducts[0];
+    let nextQuickSends = s.quickSends;
+    if (parsed.bundle.quickSends && parsed.bundle.quickSends.length > 0) {
+      if ((opts?.mode ?? "merge") === "replace") {
+        nextQuickSends = parsed.bundle.quickSends;
+      } else {
+        const existingContents = new Set(s.quickSends.map((q) => `${q.hex}:${q.content}`));
+        const extra = parsed.bundle.quickSends.filter((q) => !existingContents.has(`${q.hex}:${q.content}`));
+        nextQuickSends = [...s.quickSends, ...extra.map((q) => ({ ...q, id: uuid() }))];
+      }
+      saveQuickSends(nextQuickSends);
+    }
+
+    set({
+      products: applied.products,
+      activeProductId: nextPid,
+      subProducts: b.subProducts,
+      activeSubProductId: sp?.id ?? "",
+      roles: b.roles,
+      activeRoleId: b.roles[0]?.id ?? "",
+      protocols: b.protocols,
+      activeProtocolId:
+        b.protocols.find((p) => p.id === sp?.protocolId)?.id ??
+        b.protocols.find((p) => p.subProductId === sp?.id)?.id ??
+        b.protocols[0]?.id ??
+        "",
+      rules: b.rules,
+      cases: b.cases,
+      suites: b.suites,
+      activeCaseId: b.cases[0]?.id ?? "",
+      activeSuiteId: b.suites[0]?.id ?? "",
+      quickSends: nextQuickSends,
+      serialMsg: `已导入 ${applied.importedProtocols} 份协议 · ${applied.importedCases} 条用例`,
+    });
+    scheduleSave();
+    return {
+      ok: true,
+      message: `已导入 ${applied.importedProtocols} 份协议、${applied.importedCases} 条用例（工作区数：${applied.products.length}）`,
+    };
+  },
+
+  syncWorkspaceToLan: async () => {
+    try {
+      const { isTauri, resolveLanApiBase, probeLanServer } = await import("./serial");
+      const json = get().exportBundleJson("all");
+      if (isTauri()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("lan_sync_workspace", { json });
+      } else {
+        const base = resolveLanApiBase();
+        if (base !== null && (await probeLanServer(base))) {
+          await fetch(`${base}/api/workspace`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: json,
+          }).catch(() => {});
+        }
+      }
+    } catch {
+      /* noop */
+    }
+  },
+
+  pullWorkspaceFromLan: async (baseUrl, mode = "merge") => {
+    try {
+      const clean = baseUrl.trim().replace(/\/+$/, "");
+      const resp = await fetch(`${clean}/api/workspace`, { signal: AbortSignal.timeout(3000) });
+      if (!resp.ok) {
+        return { ok: false, message: `拉取失败（HTTP ${resp.status}）` };
+      }
+      const text = await resp.text();
+      if (!text.trim() || text.trim() === "{}") {
+        return { ok: false, message: "远程主机工作区为空" };
+      }
+      const res = get().importBundleJson(text, { mode });
+      if (!res.ok) return { ok: false, message: res.error };
+      set({ serialMsg: `已从局域网拉取：${res.message}` });
+      return { ok: true, message: res.message };
+    } catch (e) {
+      return { ok: false, message: `拉取失败：${(e as Error).message}` };
+    }
+  },
+
+  pushWorkspaceToRemoteLan: async (baseUrl) => {
+    try {
+      const clean = baseUrl.trim().replace(/\/+$/, "");
+      const json = get().exportBundleJson("all");
+      const resp = await fetch(`${clean}/api/workspace`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: json,
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!resp.ok) {
+        return { ok: false, message: `推送失败（HTTP ${resp.status}）` };
+      }
+      set({ serialMsg: "已将本地全部工作区推送到局域网主机" });
+      return { ok: true, message: "推送成功" };
+    } catch (e) {
+      return { ok: false, message: `推送失败：${(e as Error).message}` };
+    }
   },
   };
 });

@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import {
+  applyImportBundle,
+  buildExportBundle,
+  parseImportPayload,
+  type BucketData,
+} from "../src/engine/exchange";
+import { CRANE_PROTOCOL, type PdlProtocol } from "../src/engine/pdl";
+import type { CaseItem, ProductItem } from "../src/engine/types";
+
+let seq = 1;
+const makeId = () => `id-${seq++}`;
+
+const protoA: PdlProtocol = {
+  ...CRANE_PROTOCOL,
+  id: "proto-1",
+  name: "主控指令协议",
+  productId: "prod-1",
+  subProductId: "sub-1",
+};
+
+const caseA: CaseItem = {
+  id: "case-1",
+  productId: "prod-1",
+  subProductId: "sub-1",
+  name: "握手压测用例",
+  roleId: "role-1",
+  tags: ["冒烟"],
+  status: "idle",
+  statusText: "待运行",
+  stepCount: 1,
+  assertionCount: 0,
+  steps: [{ id: "step-1", kind: "send", text: "CA 35 01" }],
+  yaml: "",
+  actions: [
+    {
+      id: "act-1",
+      name: "周期握手",
+      protocolId: "proto-1",
+      messageId: protoA.messages[0]?.id,
+      intervalMs: 500,
+      enabled: true,
+      fields: [],
+    },
+  ],
+};
+
+const products: ProductItem[] = [
+  { id: "prod-1", name: "产品A", defaultHeader: "CA 35", defaultChecksum: "CRC16_MODBUS" },
+];
+
+const buckets: Record<string, BucketData> = {
+  "prod-1": {
+    subProducts: [{ id: "sub-1", productId: "prod-1", name: "主板", protocolId: "proto-1" }],
+    roles: [{ id: "role-1", subProductId: "sub-1", name: "主机", address: 1 }],
+    protocols: [protoA],
+    rules: [],
+    cases: [caseA],
+    suites: [{ id: "suite-1", productId: "prod-1", name: "冒烟", count: 1, desc: "" }],
+  },
+};
+
+// 1. 全量/工作区导出与解析校验
+const bundleProduct = buildExportBundle({
+  scope: "product",
+  products,
+  buckets,
+  activeProductId: "prod-1",
+  quickSends: [{ id: "qs1", enabled: true, hex: true, content: "CA 35", note: "测试" }],
+});
+const rawBundle = JSON.stringify(bundleProduct);
+const parsed = parseImportPayload(rawBundle);
+assert.equal(parsed.ok, true);
+if (parsed.ok) {
+  assert.equal(parsed.summary.scope, "product");
+  assert.equal(parsed.summary.protocolCount, 1);
+  assert.equal(parsed.summary.caseCount, 1);
+  assert.equal(parsed.summary.quickSendCount, 1);
+}
+
+// 2. Merge 模式导入到新产品并校验 UUID 重排且内部外键保持一致
+if (parsed.ok) {
+  const merged = applyImportBundle({
+    products,
+    buckets,
+    activeProductId: "prod-1",
+    bundle: parsed.bundle,
+    mode: "merge",
+    mergeIntoActiveProduct: false,
+    makeId,
+  });
+  assert.equal(merged.products.length, 2);
+  const newProd = merged.products[1];
+  assert.equal(newProd.name, "产品A (导入)");
+  const newBucket = merged.buckets[newProd.id];
+  assert.equal(newBucket.protocols.length, 1);
+  assert.equal(newBucket.cases.length, 1);
+  assert.notEqual(newBucket.protocols[0].id, "proto-1");
+  assert.equal(newBucket.subProducts[0].protocolId, newBucket.protocols[0].id);
+  assert.equal(newBucket.cases[0].actions?.[0].protocolId, newBucket.protocols[0].id);
+  assert.equal(newBucket.cases[0].actions?.[0].messageId, newBucket.protocols[0].messages[0].id);
+}
+
+// 3. 单协议导出 & 直接粘贴单协议 JSON 导入当前工作区
+const protoBundle = buildExportBundle({
+  scope: "protocol",
+  products,
+  buckets,
+  activeProductId: "prod-1",
+  protocolId: "proto-1",
+});
+assert.equal(protoBundle.scope, "protocol");
+assert.equal(protoBundle.protocols.length, 1);
+
+const parsedSingle = parseImportPayload(JSON.stringify(protoA));
+assert.equal(parsedSingle.ok, true);
+if (parsedSingle.ok) {
+  const mergedSingle = applyImportBundle({
+    products,
+    buckets,
+    activeProductId: "prod-1",
+    bundle: parsedSingle.bundle,
+    mode: "merge",
+    makeId,
+  });
+  assert.equal(mergedSingle.buckets["prod-1"].protocols.length, 2);
+  assert.notEqual(mergedSingle.buckets["prod-1"].protocols[0].id, "proto-1");
+}
+
+// 4. 覆盖模式 (all scope)
+const allBundle = buildExportBundle({
+  scope: "all",
+  products,
+  buckets,
+  activeProductId: "prod-1",
+});
+const replaced = applyImportBundle({
+  products: [{ id: "other", name: "旧工作区" }],
+  buckets: { other: { subProducts: [], roles: [], protocols: [], rules: [], cases: [], suites: [] } },
+  activeProductId: "other",
+  bundle: allBundle,
+  mode: "replace",
+  makeId,
+});
+assert.equal(replaced.products.length, 1);
+assert.equal(replaced.products[0].id, "prod-1");
+assert.equal(replaced.nextActiveProductId, "prod-1");
+
+// 5. 非法 JSON 防护
+const bad1 = parseImportPayload("{broken json");
+assert.equal(bad1.ok, false);
+const bad2 = parseImportPayload('{"foo": 123}');
+assert.equal(bad2.ok, false);
+
+console.log("[test-exchange] OK: export/import bundle, UUID remap merge, replace, and single protocol tests passed.");

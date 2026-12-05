@@ -737,6 +737,10 @@ export function ProtocolPage() {
             <Icon cp={IC.search} size={11} color="var(--t2)" />
             <span>校验详情</span>
           </button>
+          <button className="btn" onClick={() => useStore.getState().openImportExportModal("protocol", active.id)} title="导出当前协议或导入他人分享的协议 JSON">
+            <Icon cp={IC.download} size={11} color="var(--t2)" />
+            <span>导入/导出</span>
+          </button>
           <button className="btn" onClick={() => duplicateProtocol()}>
             <Icon cp={IC.split} size={11} color="var(--t2)" />
             <span>另存为新版本</span>

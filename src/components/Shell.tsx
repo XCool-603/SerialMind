@@ -2,6 +2,8 @@ import { useState } from "react";
 import { useStore, type ViewKey } from "../engine/store";
 import { getStorageError, getStorageMode } from "../engine/db";
 import { HelpModal } from "./HelpModal";
+import { ImportExportModal } from "./ImportExportModal";
+import { LanModal } from "./LanModal";
 import { healthState } from "../engine/health";
 import { Icon, IC } from "./Icon";
 import { extractMessageCmdMeta } from "../engine/codec";
@@ -115,6 +117,16 @@ export function TopBar() {
                 <span>重命名</span>
               </button>
               <button
+                className="menu-item"
+                onClick={() => {
+                  setProductMenu(false);
+                  useStore.getState().openImportExportModal("product");
+                }}
+              >
+                <Icon cp={IC.download} size={11} color="var(--accent)" />
+                <span>导入 / 导出 (.json)</span>
+              </button>
+              <button
                 className="menu-item danger"
                 onClick={() => {
                   setProductMenu(false);
@@ -136,18 +148,25 @@ export function TopBar() {
           style={{ height: 26, fontSize: 11, background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 4, padding: "0 6px", fontWeight: 600, maxWidth: 165 }}
           value={connection.port}
           onFocus={() => void refreshPorts()}
-          onChange={(e) => setSerialParam({ port: e.target.value })}
+          onChange={(e) => {
+            if (e.target.value === "__lan_config__") {
+              useStore.getState().setLanModalOpen(true);
+              return;
+            }
+            setSerialParam({ port: e.target.value });
+          }}
           disabled={connection.connected}
-          title="选择串口设备"
+          title="选择串口设备 / TCP 串口 / 局域网共享串口"
         >
           {availablePorts.length === 0 && <option value="">未检测到串口</option>}
           {connection.port && connection.port !== "__mock__" && !availablePorts.some((p) => p.name === connection.port) && (
             <option value={connection.port}>{connection.port} (上次)</option>
           )}
           {availablePorts.map((p) => (
-            <option key={p.name} value={p.name}>{p.name} {p.detail ? `(${p.detail})` : ""}</option>
+            <option key={p.name} value={p.name}>{p.name === "__attach__" ? "局域网共享串口" : p.name} {p.detail ? `(${p.detail})` : ""}</option>
           ))}
           <option value="__mock__">模拟设备 (回环测试)</option>
+          <option value="__lan_config__">+ 局域网 / TCP 连接…</option>
         </select>
 
         <button
@@ -313,6 +332,26 @@ export function TopBar() {
 
       <div className="topbar-actions">
         <button
+          className="btn"
+          style={{ height: 26, fontSize: 11 }}
+          onClick={() => useStore.getState().openImportExportModal("product")}
+          title="导入 / 导出工作区与协议 (.json)"
+        >
+          <Icon cp={IC.download} size={12} color="var(--accent)" />
+          <span>导入导出</span>
+        </button>
+
+        <button
+          className="btn"
+          style={{ height: 26, fontSize: 11 }}
+          onClick={() => useStore.getState().setLanModalOpen(true)}
+          title="局域网共享与远程连接 / TCP 串口"
+        >
+          <Icon cp={IC.link} size={12} color="var(--accent)" />
+          <span>局域网</span>
+        </button>
+
+        <button
           className="ai-switch"
           style={{ background: "var(--bg-purple-2)", borderColor: "#d8b4fe" }}
           onClick={() => useStore.getState().toggleAi()}
@@ -335,6 +374,8 @@ export function TopBar() {
         </button>
       </div>
       {helpOpen && <HelpModal onClose={() => setHelpOpen(false)} />}
+      <ImportExportModal />
+      <LanModal />
     </header>
   );
 }

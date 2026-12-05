@@ -1,23 +1,112 @@
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::Serialize;
-use serialport::{SerialPort, SerialPortType};
+use serde::{Deserialize, Serialize};
+use serialport::{ClearBuffer, SerialPort, SerialPortType};
 use tauri::{AppHandle, Emitter, State};
 
-/// 串口句柄状态：写句柄留在状态里，读线程持有独立存活标志避免切口竞争
+enum ActiveTransport {
+    Serial(Box<dyn SerialPort>),
+    Tcp(TcpStream),
+}
+
+impl ActiveTransport {
+    fn write_bytes(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            ActiveTransport::Serial(p) => p.write_all(data),
+            ActiveTransport::Tcp(s) => s.write_all(data),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self {
+            ActiveTransport::Serial(p) => {
+                let _ = p.clear(ClearBuffer::All);
+            }
+            ActiveTransport::Tcp(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct RxChunk {
+    seq: u64,
+    bytes: Vec<u8>,
+}
+
+struct LanShared {
+    http_running: AtomicBool,
+    http_stop: Mutex<Option<Arc<AtomicBool>>>,
+    http_port: Mutex<u16>,
+    tcp_running: AtomicBool,
+    tcp_stop: Mutex<Option<Arc<AtomicBool>>>,
+    tcp_port: Mutex<u16>,
+    workspace_json: Mutex<String>,
+    rx_seq: AtomicU64,
+    rx_ring: Mutex<VecDeque<RxChunk>>,
+    bridge_clients: Mutex<Vec<TcpStream>>,
+}
+
+impl Default for LanShared {
+    fn default() -> Self {
+        Self {
+            http_running: AtomicBool::new(false),
+            http_stop: Mutex::new(None),
+            http_port: Mutex::new(8088),
+            tcp_running: AtomicBool::new(false),
+            tcp_stop: Mutex::new(None),
+            tcp_port: Mutex::new(0),
+            workspace_json: Mutex::new("{}".to_string()),
+            rx_seq: AtomicU64::new(0),
+            rx_ring: Mutex::new(VecDeque::with_capacity(512)),
+            bridge_clients: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl LanShared {
+    fn push_rx(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let seq = self.rx_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut ring) = self.rx_ring.lock() {
+            if ring.len() >= 500 {
+                ring.pop_front();
+            }
+            ring.push_back(RxChunk {
+                seq,
+                bytes: bytes.to_vec(),
+            });
+        }
+        if let Ok(mut clients) = self.bridge_clients.lock() {
+            clients.retain_mut(|c| c.write_all(bytes).is_ok());
+        }
+    }
+}
+
+/// 串口/TCP 写句柄与读线程状态（跨桌面端口、TCP 透传及局域网代理共享）
 struct SerialState {
-    port: Mutex<Option<Box<dyn SerialPort>>>,
+    transport: Arc<Mutex<Option<ActiveTransport>>>,
     alive: Mutex<Option<Arc<AtomicBool>>>,
+    port_name: Arc<Mutex<String>>,
+    lan: Arc<LanShared>,
 }
 
 impl Default for SerialState {
     fn default() -> Self {
         Self {
-            port: Mutex::new(None),
+            transport: Arc::new(Mutex::new(None)),
             alive: Mutex::new(None),
+            port_name: Arc::new(Mutex::new(String::new())),
+            lan: Arc::new(LanShared::default()),
         }
     }
 }
@@ -33,6 +122,199 @@ struct PortInfo {
 struct HttpResp {
     status: u16,
     body: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LanStatus {
+    http_running: bool,
+    http_port: u16,
+    tcp_running: bool,
+    tcp_port: u16,
+    ips: Vec<String>,
+    port_name: String,
+    connected: bool,
+}
+
+fn collect_local_ips() -> Vec<String> {
+    let mut ips: Vec<String> = Vec::new();
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                if let IpAddr::V4(v4) = addr.ip() {
+                    if !v4.is_loopback() {
+                        ips.push(v4.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(host) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+        if let Ok(addrs) = format!("{host}:0").to_socket_addrs() {
+            for a in addrs {
+                if let IpAddr::V4(v4) = a.ip() {
+                    let s = v4.to_string();
+                    if !v4.is_loopback() && !s.starts_with("169.254.") && !ips.contains(&s) {
+                        ips.push(s);
+                    }
+                }
+            }
+        }
+    }
+    if ips.is_empty() {
+        ips.push("127.0.0.1".to_string());
+    }
+    ips
+}
+
+fn build_lan_status(state: &SerialState) -> LanStatus {
+    let http_running = state.lan.http_running.load(Ordering::SeqCst);
+    let tcp_running = state.lan.tcp_running.load(Ordering::SeqCst);
+    let http_port = *state.lan.http_port.lock().unwrap_or_else(|e| e.into_inner());
+    let tcp_port = *state.lan.tcp_port.lock().unwrap_or_else(|e| e.into_inner());
+    let port_name = state.port_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let connected = state
+        .transport
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    LanStatus {
+        http_running,
+        http_port,
+        tcp_running,
+        tcp_port,
+        ips: collect_local_ips(),
+        port_name,
+        connected,
+    }
+}
+
+fn stop_active_transport(state: &SerialState) {
+    if let Ok(mut flag_guard) = state.alive.lock() {
+        if let Some(old_flag) = flag_guard.take() {
+            old_flag.store(false, Ordering::SeqCst);
+        }
+    }
+    if let Ok(mut guard) = state.transport.lock() {
+        if let Some(mut old) = guard.take() {
+            old.shutdown();
+        }
+    }
+    if let Ok(mut pn) = state.port_name.lock() {
+        pn.clear();
+    }
+}
+
+fn spawn_reader_loop<R: Read + Send + 'static>(
+    app: AppHandle,
+    mut reader: R,
+    label: String,
+    alive: Arc<AtomicBool>,
+    transport: Arc<Mutex<Option<ActiveTransport>>>,
+    port_name: Arc<Mutex<String>>,
+    lan: Arc<LanShared>,
+) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        let mut unexpected_close = false;
+        while alive.load(Ordering::SeqCst) {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    unexpected_close = true;
+                    break;
+                }
+                Ok(n) => {
+                    let slice = &buf[..n];
+                    lan.push_rx(slice);
+                    let _ = app.emit("serial://data", slice.to_vec());
+                }
+                Err(ref e) if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock => {}
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => {
+                    unexpected_close = true;
+                    break;
+                }
+            }
+        }
+        if unexpected_close && alive.load(Ordering::SeqCst) {
+            if let Ok(mut g) = transport.lock() {
+                *g = None;
+            }
+            if let Ok(mut pn) = port_name.lock() {
+                pn.clear();
+            }
+            let _ = app.emit("serial://closed", label);
+        }
+    });
+}
+
+fn do_open_serial(
+    app: &AppHandle,
+    state: &SerialState,
+    path: String,
+    baud: u32,
+    data_bits: Option<u8>,
+    stop_bits: Option<u8>,
+    parity: Option<String>,
+    flow_control: Option<String>,
+) -> Result<String, String> {
+    stop_active_transport(state);
+
+    let db = match data_bits.unwrap_or(8) {
+        5 => serialport::DataBits::Five,
+        6 => serialport::DataBits::Six,
+        7 => serialport::DataBits::Seven,
+        _ => serialport::DataBits::Eight,
+    };
+    let sb = match stop_bits.unwrap_or(1) {
+        2 => serialport::StopBits::Two,
+        _ => serialport::StopBits::One,
+    };
+    let par = match parity.as_deref().unwrap_or("none") {
+        "odd" => serialport::Parity::Odd,
+        "even" => serialport::Parity::Even,
+        _ => serialport::Parity::None,
+    };
+    let fc = match flow_control.as_deref().unwrap_or("none") {
+        "hardware" => serialport::FlowControl::Hardware,
+        "software" => serialport::FlowControl::Software,
+        _ => serialport::FlowControl::None,
+    };
+
+    let port = serialport::new(&path, baud)
+        .data_bits(db)
+        .parity(par)
+        .stop_bits(sb)
+        .flow_control(fc)
+        .timeout(Duration::from_millis(50))
+        .open()
+        .map_err(|e| format!("打开 {path} 失败：{e}"))?;
+
+    let reader = port.try_clone().map_err(|e| e.to_string())?;
+    {
+        let mut guard = state.transport.lock().map_err(|e| e.to_string())?;
+        *guard = Some(ActiveTransport::Serial(port));
+    }
+    if let Ok(mut pn) = state.port_name.lock() {
+        *pn = path.clone();
+    }
+
+    let alive = Arc::new(AtomicBool::new(true));
+    if let Ok(mut flag_guard) = state.alive.lock() {
+        *flag_guard = Some(alive.clone());
+    }
+
+    spawn_reader_loop(
+        app.clone(),
+        reader,
+        path.clone(),
+        alive,
+        state.transport.clone(),
+        state.port_name.clone(),
+        state.lan.clone(),
+    );
+
+    Ok(path)
 }
 
 /// 走 Rust 侧发 HTTP，绕开 WebView 的 CORS 限制（第三方中转站通常不给 CORS 头）
@@ -74,8 +356,7 @@ async fn ai_http(
     Ok(HttpResp { status, body: text })
 }
 
-#[tauri::command]
-fn list_ports() -> Result<Vec<PortInfo>, String> {
+fn enum_ports_internal() -> Result<Vec<PortInfo>, String> {
     let ports = serialport::available_ports().map_err(|e| e.to_string())?;
     Ok(ports
         .into_iter()
@@ -104,6 +385,11 @@ fn list_ports() -> Result<Vec<PortInfo>, String> {
 }
 
 #[tauri::command]
+fn list_ports() -> Result<Vec<PortInfo>, String> {
+    enum_ports_internal()
+}
+
+#[tauri::command]
 fn open_port(
     app: AppHandle,
     state: State<'_, SerialState>,
@@ -114,109 +400,628 @@ fn open_port(
     parity: Option<String>,
     flow_control: Option<String>,
 ) -> Result<String, String> {
-    // 先停掉旧读线程并关掉旧连接
-    if let Ok(mut flag_guard) = state.alive.lock() {
-        if let Some(old_flag) = flag_guard.take() {
-            old_flag.store(false, Ordering::SeqCst);
-        }
-    }
+    do_open_serial(&app, &state, path, baud, data_bits, stop_bits, parity, flow_control)
+}
+
+#[tauri::command]
+fn open_tcp(
+    app: AppHandle,
+    state: State<'_, SerialState>,
+    host: String,
+    port: u16,
+) -> Result<String, String> {
+    stop_active_transport(&state);
+
+    let target = format!("{}:{}", host.trim(), port);
+    let addr: SocketAddr = target
+        .to_socket_addrs()
+        .map_err(|e| format!("无法解析地址 {target}：{e}"))?
+        .next()
+        .ok_or_else(|| format!("地址 {target} 无可用 IP"))?;
+
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|e| format!("连接 {target} 失败：{e}"))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let reader = stream.try_clone().map_err(|e| e.to_string())?;
+
+    let label = format!("tcp://{target}");
     {
-        let mut guard = state.port.lock().map_err(|e| e.to_string())?;
-        if let Some(old) = guard.take() {
-            let _ = old.clear(ClearBuffer::All);
-        }
+        let mut guard = state.transport.lock().map_err(|e| e.to_string())?;
+        *guard = Some(ActiveTransport::Tcp(stream));
     }
-
-    let db = match data_bits.unwrap_or(8) {
-        5 => serialport::DataBits::Five,
-        6 => serialport::DataBits::Six,
-        7 => serialport::DataBits::Seven,
-        _ => serialport::DataBits::Eight,
-    };
-    let sb = match stop_bits.unwrap_or(1) {
-        2 => serialport::StopBits::Two,
-        _ => serialport::StopBits::One,
-    };
-    let par = match parity.as_deref().unwrap_or("none") {
-        "odd" => serialport::Parity::Odd,
-        "even" => serialport::Parity::Even,
-        _ => serialport::Parity::None,
-    };
-    let fc = match flow_control.as_deref().unwrap_or("none") {
-        "hardware" => serialport::FlowControl::Hardware,
-        "software" => serialport::FlowControl::Software,
-        _ => serialport::FlowControl::None,
-    };
-
-    let port = serialport::new(&path, baud)
-        .data_bits(db)
-        .parity(par)
-        .stop_bits(sb)
-        .flow_control(fc)
-        .timeout(Duration::from_millis(50))
-        .open()
-        .map_err(|e| format!("打开 {path} 失败：{e}"))?;
-
-    let mut reader = port.try_clone().map_err(|e| e.to_string())?;
-
-    {
-        let mut guard = state.port.lock().map_err(|e| e.to_string())?;
-        *guard = Some(port);
+    if let Ok(mut pn) = state.port_name.lock() {
+        *pn = label.clone();
     }
 
     let alive = Arc::new(AtomicBool::new(true));
     if let Ok(mut flag_guard) = state.alive.lock() {
         *flag_guard = Some(alive.clone());
     }
-    let port_name = path.clone();
 
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        let mut unexpected_close = false;
-        while alive.load(Ordering::SeqCst) {
-            match reader.read(&mut buf) {
-                Ok(0) => {}
-                Ok(n) => {
-                    let _ = app.emit("serial://data", buf[..n].to_vec());
-                }
-                Err(ref e) if e.kind() == ErrorKind::TimedOut => {}
-                Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => {
-                    unexpected_close = true;
-                    break;
-                }
-            }
-        }
-        if unexpected_close && alive.load(Ordering::SeqCst) {
-            let _ = app.emit("serial://closed", port_name);
-        }
-    });
+    spawn_reader_loop(
+        app,
+        reader,
+        label.clone(),
+        alive,
+        state.transport.clone(),
+        state.port_name.clone(),
+        state.lan.clone(),
+    );
 
-    Ok(path)
+    Ok(label)
 }
 
 #[tauri::command]
 fn write_port(state: State<'_, SerialState>, data: Vec<u8>) -> Result<(), String> {
-    let mut guard = state.port.lock().map_err(|e| e.to_string())?;
+    let mut guard = state.transport.lock().map_err(|e| e.to_string())?;
     match guard.as_mut() {
-        Some(port) => port.write_all(&data).map_err(|e| e.to_string()),
-        None => Err("串口未打开".into()),
+        Some(t) => t.write_bytes(&data).map_err(|e| e.to_string()),
+        None => Err("串口/网络端口未打开".into()),
     }
 }
 
 #[tauri::command]
 fn close_port(state: State<'_, SerialState>) -> Result<(), String> {
-    if let Ok(mut flag_guard) = state.alive.lock() {
-        if let Some(old_flag) = flag_guard.take() {
-            old_flag.store(false, Ordering::SeqCst);
-        }
-    }
-    let mut guard = state.port.lock().map_err(|e| e.to_string())?;
-    *guard = None;
+    stop_active_transport(&state);
     Ok(())
 }
 
-use serialport::ClearBuffer;
+#[tauri::command]
+fn get_local_ips() -> Vec<String> {
+    collect_local_ips()
+}
+
+#[tauri::command]
+fn lan_status(state: State<'_, SerialState>) -> LanStatus {
+    build_lan_status(&state)
+}
+
+#[tauri::command]
+fn lan_sync_workspace(state: State<'_, SerialState>, json: String) -> Result<(), String> {
+    let mut guard = state.lan.workspace_json.lock().map_err(|e| e.to_string())?;
+    *guard = json;
+    Ok(())
+}
+
+fn mime_for_path(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if lower.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if lower.ends_with(".wasm") {
+        "application/wasm"
+    } else if lower.ends_with(".woff2") {
+        "font/woff2"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".ico") {
+        "image/x-icon"
+    } else if lower.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn read_asset_bytes(app: &AppHandle, req_path: &str) -> Option<(Vec<u8>, String)> {
+    let clean = req_path.trim_start_matches('/');
+    let rel = if clean.is_empty() { "index.html" } else { clean };
+    if let Some(asset) = app.asset_resolver().get(rel.to_string()) {
+        return Some((asset.bytes, asset.mime_type));
+    }
+    // 开发模式下若 asset_resolver 未内嵌 dist，兜底尝试读取工作目录下的 dist/
+    let candidates = [
+        PathBuf::from("dist").join(rel),
+        PathBuf::from("..").join("dist").join(rel),
+    ];
+    for p in candidates {
+        if let Ok(bytes) = std::fs::read(&p) {
+            return Some((bytes, mime_for_path(rel).to_string()));
+        }
+    }
+    None
+}
+
+fn send_http_response(stream: &mut TcpStream, status: u16, status_text: &str, content_type: &str, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut raw = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+
+    while header_end.is_none() {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        raw.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos + 4);
+        }
+        if raw.len() > 65536 {
+            return None;
+        }
+    }
+    let hend = header_end?;
+    let head_str = String::from_utf8_lossy(&raw[..hend]);
+    let mut lines = head_str.lines();
+    let req_line = lines.next()?.trim().to_string();
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+
+    let mut content_len: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse::<usize>().unwrap_or(0).min(16 * 1024 * 1024);
+            }
+        }
+    }
+
+    let mut body = raw[hend..].to_vec();
+    while body.len() < content_len {
+        let need = (content_len - body.len()).min(8192);
+        let n = stream.read(&mut tmp[..need]).ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_len);
+    Some((method, target, body))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LanSerialOpenBody {
+    path: String,
+    baud: Option<u32>,
+    data_bits: Option<u8>,
+    stop_bits: Option<u8>,
+    parity: Option<String>,
+    flow_control: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LanWriteBody {
+    bytes: Vec<u8>,
+}
+
+fn handle_http_client(
+    app: &AppHandle,
+    mut stream: TcpStream,
+    transport: &Arc<Mutex<Option<ActiveTransport>>>,
+    alive: &Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    port_name: &Arc<Mutex<String>>,
+    lan: &Arc<LanShared>,
+) {
+    let Some((method, target, body)) = read_http_request(&mut stream) else {
+        return;
+    };
+    if method == "OPTIONS" {
+        send_http_response(&mut stream, 204, "No Content", "text/plain", b"");
+        return;
+    }
+
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+
+    match (method.as_str(), path) {
+        ("GET", "/api/info") => {
+            let p_name = port_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let conn = transport.lock().map(|g| g.is_some()).unwrap_or(false);
+            let http_port = *lan.http_port.lock().unwrap_or_else(|e| e.into_inner());
+            let tcp_port = *lan.tcp_port.lock().unwrap_or_else(|e| e.into_inner());
+            let info = serde_json::json!({
+                "ok": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "connected": conn,
+                "portName": p_name,
+                "httpPort": http_port,
+                "tcpPort": tcp_port,
+                "ips": collect_local_ips(),
+            });
+            send_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", info.to_string().as_bytes());
+        }
+        ("GET", "/api/workspace") => {
+            let ws = lan.workspace_json.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            send_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", ws.as_bytes());
+        }
+        ("POST", "/api/workspace") => {
+            let text = String::from_utf8_lossy(&body).to_string();
+            if serde_json::from_str::<serde_json::Value>(&text).is_err() {
+                send_http_response(&mut stream, 400, "Bad Request", "application/json", br#"{"ok":false,"error":"invalid json"}"#);
+                return;
+            }
+            if let Ok(mut g) = lan.workspace_json.lock() {
+                *g = text.clone();
+            }
+            let _ = app.emit("lan://workspace-updated", text);
+            send_http_response(&mut stream, 200, "OK", "application/json", br#"{"ok":true}"#);
+        }
+        ("GET", "/api/serial/ports") => match enum_ports_internal() {
+            Ok(list) => {
+                let s = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                send_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", s.as_bytes());
+            }
+            Err(e) => {
+                let s = serde_json::json!({"ok": false, "error": e}).to_string();
+                send_http_response(&mut stream, 500, "Error", "application/json; charset=utf-8", s.as_bytes());
+            }
+        },
+        ("POST", "/api/serial/open") => {
+            let parsed: Result<LanSerialOpenBody, _> = serde_json::from_slice(&body);
+            let Ok(req) = parsed else {
+                send_http_response(&mut stream, 400, "Bad Request", "application/json", br#"{"ok":false,"error":"bad json"}"#);
+                return;
+            };
+            {
+                let has_open = transport.lock().map(|g| g.is_some()).unwrap_or(false);
+                let cur_name = port_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if has_open && (req.path == "__attach__" || req.path == cur_name) {
+                    let ok = serde_json::json!({"ok": true, "name": cur_name, "attached": true}).to_string();
+                    send_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", ok.as_bytes());
+                    return;
+                }
+                if req.path == "__attach__" && !has_open {
+                    send_http_response(&mut stream, 400, "Bad Request", "application/json; charset=utf-8", r#"{"ok":false,"error":"主机当前未打开任何串口"}"#.as_bytes());
+                    return;
+                }
+            }
+            // 打开前清掉旧串口并复用内部打开逻辑
+            if let Ok(mut fg) = alive.lock() {
+                if let Some(old) = fg.take() {
+                    old.store(false, Ordering::SeqCst);
+                }
+            }
+            if let Ok(mut tg) = transport.lock() {
+                if let Some(mut old) = tg.take() {
+                    old.shutdown();
+                }
+            }
+            if let Some(addr_raw) = req.path.strip_prefix("tcp://") {
+                match addr_raw.to_socket_addrs().ok().and_then(|mut it| it.next()) {
+                    None => {
+                        let err = serde_json::json!({"ok": false, "error": format!("无法解析 TCP 地址：{addr_raw}")}).to_string();
+                        send_http_response(&mut stream, 400, "Bad Request", "application/json; charset=utf-8", err.as_bytes());
+                    }
+                    Some(sock) => match TcpStream::connect_timeout(&sock, Duration::from_secs(4)) {
+                        Ok(tcp) => {
+                            let _ = tcp.set_read_timeout(Some(Duration::from_millis(50)));
+                            let _ = tcp.set_nodelay(true);
+                            if let Ok(reader) = tcp.try_clone() {
+                                if let Ok(mut tg) = transport.lock() {
+                                    *tg = Some(ActiveTransport::Tcp(tcp));
+                                }
+                                if let Ok(mut pn) = port_name.lock() {
+                                    *pn = req.path.clone();
+                                }
+                                let flag = Arc::new(AtomicBool::new(true));
+                                if let Ok(mut fg) = alive.lock() {
+                                    *fg = Some(flag.clone());
+                                }
+                                spawn_reader_loop(
+                                    app.clone(),
+                                    reader,
+                                    req.path.clone(),
+                                    flag,
+                                    transport.clone(),
+                                    port_name.clone(),
+                                    lan.clone(),
+                                );
+                                let ok = serde_json::json!({"ok": true, "name": req.path}).to_string();
+                                send_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", ok.as_bytes());
+                            } else {
+                                send_http_response(&mut stream, 500, "Error", "application/json", br#"{"ok":false,"error":"clone tcp failed"}"#);
+                            }
+                        }
+                        Err(e) => {
+                            let err = serde_json::json!({"ok": false, "error": format!("TCP 连接失败：{e}")}).to_string();
+                            send_http_response(&mut stream, 500, "Error", "application/json; charset=utf-8", err.as_bytes());
+                        }
+                    },
+                }
+                return;
+            }
+            let baud = req.baud.unwrap_or(115200);
+            let db = match req.data_bits.unwrap_or(8) {
+                5 => serialport::DataBits::Five,
+                6 => serialport::DataBits::Six,
+                7 => serialport::DataBits::Seven,
+                _ => serialport::DataBits::Eight,
+            };
+            let sb = match req.stop_bits.unwrap_or(1) {
+                2 => serialport::StopBits::Two,
+                _ => serialport::StopBits::One,
+            };
+            let par = match req.parity.as_deref().unwrap_or("none") {
+                "odd" => serialport::Parity::Odd,
+                "even" => serialport::Parity::Even,
+                _ => serialport::Parity::None,
+            };
+            let fc = match req.flow_control.as_deref().unwrap_or("none") {
+                "hardware" => serialport::FlowControl::Hardware,
+                "software" => serialport::FlowControl::Software,
+                _ => serialport::FlowControl::None,
+            };
+            match serialport::new(&req.path, baud)
+                .data_bits(db)
+                .parity(par)
+                .stop_bits(sb)
+                .flow_control(fc)
+                .timeout(Duration::from_millis(50))
+                .open()
+            {
+                Ok(port) => {
+                    if let Ok(reader) = port.try_clone() {
+                        if let Ok(mut tg) = transport.lock() {
+                            *tg = Some(ActiveTransport::Serial(port));
+                        }
+                        if let Ok(mut pn) = port_name.lock() {
+                            *pn = req.path.clone();
+                        }
+                        let flag = Arc::new(AtomicBool::new(true));
+                        if let Ok(mut fg) = alive.lock() {
+                            *fg = Some(flag.clone());
+                        }
+                        spawn_reader_loop(
+                            app.clone(),
+                            reader,
+                            req.path.clone(),
+                            flag,
+                            transport.clone(),
+                            port_name.clone(),
+                            lan.clone(),
+                        );
+                        let ok = serde_json::json!({"ok": true, "name": req.path}).to_string();
+                        send_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", ok.as_bytes());
+                    } else {
+                        send_http_response(&mut stream, 500, "Error", "application/json", br#"{"ok":false,"error":"clone port failed"}"#);
+                    }
+                }
+                Err(e) => {
+                    let err = serde_json::json!({"ok": false, "error": format!("打开失败：{e}")}).to_string();
+                    send_http_response(&mut stream, 500, "Error", "application/json; charset=utf-8", err.as_bytes());
+                }
+            }
+        }
+        ("POST", "/api/serial/close") => {
+            if let Ok(mut fg) = alive.lock() {
+                if let Some(old) = fg.take() {
+                    old.store(false, Ordering::SeqCst);
+                }
+            }
+            if let Ok(mut tg) = transport.lock() {
+                if let Some(mut old) = tg.take() {
+                    old.shutdown();
+                }
+            }
+            if let Ok(mut pn) = port_name.lock() {
+                pn.clear();
+            }
+            send_http_response(&mut stream, 200, "OK", "application/json", br#"{"ok":true}"#);
+        }
+        ("POST", "/api/serial/write") => {
+            let parsed: Result<LanWriteBody, _> = serde_json::from_slice(&body);
+            let Ok(req) = parsed else {
+                send_http_response(&mut stream, 400, "Bad Request", "application/json", br#"{"ok":false,"error":"bad json"}"#);
+                return;
+            };
+            let res = {
+                let mut g = transport.lock().unwrap_or_else(|e| e.into_inner());
+                match g.as_mut() {
+                    Some(t) => t.write_bytes(&req.bytes).map_err(|e| e.to_string()),
+                    None => Err("主机串口未打开".into()),
+                }
+            };
+            match res {
+                Ok(_) => send_http_response(&mut stream, 200, "OK", "application/json", br#"{"ok":true}"#),
+                Err(e) => {
+                    let err = serde_json::json!({"ok": false, "error": e}).to_string();
+                    send_http_response(&mut stream, 400, "Bad Request", "application/json; charset=utf-8", err.as_bytes());
+                }
+            }
+        }
+        ("GET", "/api/serial/poll") => {
+            let since: u64 = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("since="))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let cur_seq = lan.rx_seq.load(Ordering::SeqCst);
+            let chunks: Vec<Vec<u8>> = lan
+                .rx_ring
+                .lock()
+                .map(|ring| ring.iter().filter(|c| c.seq > since).map(|c| c.bytes.clone()).collect())
+                .unwrap_or_default();
+            let p_name = port_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let conn = transport.lock().map(|g| g.is_some()).unwrap_or(false);
+            let out = serde_json::json!({
+                "seq": cur_seq,
+                "connected": conn,
+                "portName": p_name,
+                "chunks": chunks,
+            });
+            send_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", out.to_string().as_bytes());
+        }
+        ("GET", _) => {
+            if let Some((bytes, mime)) = read_asset_bytes(app, path) {
+                send_http_response(&mut stream, 200, "OK", &mime, &bytes);
+            } else if let Some((bytes, mime)) = read_asset_bytes(app, "index.html") {
+                send_http_response(&mut stream, 200, "OK", &mime, &bytes);
+            } else {
+                send_http_response(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    "text/plain; charset=utf-8",
+                    b"Asset not found. Run npm run build first.",
+                );
+            }
+        }
+        _ => {
+            send_http_response(&mut stream, 404, "Not Found", "application/json", br#"{"ok":false,"error":"not found"}"#);
+        }
+    }
+}
+
+#[tauri::command]
+fn lan_start(
+    app: AppHandle,
+    state: State<'_, SerialState>,
+    http_port: Option<u16>,
+    tcp_port: Option<u16>,
+) -> Result<LanStatus, String> {
+    let hp = http_port.unwrap_or(8088);
+    // 先停已有服务，避免端口占用
+    if let Ok(mut g) = state.lan.http_stop.lock() {
+        if let Some(flag) = g.take() {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
+    if let Ok(mut g) = state.lan.tcp_stop.lock() {
+        if let Some(flag) = g.take() {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
+    state.lan.http_running.store(false, Ordering::SeqCst);
+    state.lan.tcp_running.store(false, Ordering::SeqCst);
+
+    let listener = TcpListener::bind(("0.0.0.0", hp))
+        .map_err(|e| format!("启动局域网 Web 服务失败（端口 {hp} 可能被占用）：{e}"))?;
+    let _ = listener.set_nonblocking(true);
+
+    let stop_flag = Arc::new(AtomicBool::new(true));
+    if let Ok(mut g) = state.lan.http_stop.lock() {
+        *g = Some(stop_flag.clone());
+    }
+    if let Ok(mut p) = state.lan.http_port.lock() {
+        *p = hp;
+    }
+    state.lan.http_running.store(true, Ordering::SeqCst);
+
+    let app_c = app.clone();
+    let tr_c = state.transport.clone();
+    let al_c = Arc::new(Mutex::new(None::<Arc<AtomicBool>>));
+    let pn_c = state.port_name.clone();
+    let lan_c = state.lan.clone();
+    std::thread::spawn(move || {
+        while stop_flag.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let app_t = app_c.clone();
+                    let tr_t = tr_c.clone();
+                    let al_t = al_c.clone();
+                    let pn_t = pn_c.clone();
+                    let lan_t = lan_c.clone();
+                    std::thread::spawn(move || {
+                        handle_http_client(&app_t, stream, &tr_t, &al_t, &pn_t, &lan_t);
+                    });
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                Err(_) => break,
+            }
+        }
+        lan_c.http_running.store(false, Ordering::SeqCst);
+    });
+
+    if let Some(tp) = tcp_port.filter(|&x| x > 0) {
+        let tcp_listener = TcpListener::bind(("0.0.0.0", tp))
+            .map_err(|e| format!("启动 TCP 串口透传端口 {tp} 失败：{e}"))?;
+        let _ = tcp_listener.set_nonblocking(true);
+        let tcp_flag = Arc::new(AtomicBool::new(true));
+        if let Ok(mut g) = state.lan.tcp_stop.lock() {
+            *g = Some(tcp_flag.clone());
+        }
+        if let Ok(mut p) = state.lan.tcp_port.lock() {
+            *p = tp;
+        }
+        state.lan.tcp_running.store(true, Ordering::SeqCst);
+
+        let tr_b = state.transport.clone();
+        let lan_b = state.lan.clone();
+        std::thread::spawn(move || {
+            while tcp_flag.load(Ordering::SeqCst) {
+                match tcp_listener.accept() {
+                    Ok((client, _)) => {
+                        let _ = client.set_nodelay(true);
+                        if let Ok(mut reader) = client.try_clone() {
+                            if let Ok(mut list) = lan_b.bridge_clients.lock() {
+                                list.push(client);
+                            }
+                            let tr_w = tr_b.clone();
+                            let flag_r = tcp_flag.clone();
+                            let _ = reader.set_read_timeout(Some(Duration::from_millis(80)));
+                            std::thread::spawn(move || {
+                                let mut buf = [0u8; 4096];
+                                while flag_r.load(Ordering::SeqCst) {
+                                    match reader.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            if let Ok(mut tg) = tr_w.lock() {
+                                                if let Some(t) = tg.as_mut() {
+                                                    let _ = t.write_bytes(&buf[..n]);
+                                                }
+                                            }
+                                        }
+                                        Err(ref e) if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    Err(_) => break,
+                }
+            }
+            lan_b.tcp_running.store(false, Ordering::SeqCst);
+        });
+    } else if let Ok(mut p) = state.lan.tcp_port.lock() {
+        *p = 0;
+    }
+
+    Ok(build_lan_status(&state))
+}
+
+#[tauri::command]
+fn lan_stop(state: State<'_, SerialState>) -> LanStatus {
+    if let Ok(mut g) = state.lan.http_stop.lock() {
+        if let Some(flag) = g.take() {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
+    if let Ok(mut g) = state.lan.tcp_stop.lock() {
+        if let Some(flag) = g.take() {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
+    state.lan.http_running.store(false, Ordering::SeqCst);
+    state.lan.tcp_running.store(false, Ordering::SeqCst);
+    if let Ok(mut clients) = state.lan.bridge_clients.lock() {
+        clients.clear();
+    }
+    build_lan_status(&state)
+}
 
 pub fn run() {
     tauri::Builder::default()
@@ -224,9 +1029,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_ports,
             open_port,
+            open_tcp,
             write_port,
             close_port,
-            ai_http
+            ai_http,
+            get_local_ips,
+            lan_status,
+            lan_start,
+            lan_stop,
+            lan_sync_workspace
         ])
         .run(tauri::generate_context!())
         .expect("error while running SerialMind");
