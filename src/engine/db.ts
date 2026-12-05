@@ -9,6 +9,7 @@ import { migrate } from "./migrate";
 
 const KEY = "serialmind.db.v1";
 const LS_KEY = "serialmind.db.v1.b64";
+const LS_PENDING_KEY = "serialmind.db.v1.pending";
 const META_TENANT = "local";
 
 let db: Database | null = null;
@@ -28,8 +29,17 @@ export function getStorageError(): string {
 
 /* ---------------- IndexedDB ---------------- */
 
+let idbConnPromise: Promise<IDBDatabase> | null = null;
+let flushChain: Promise<void> = Promise.resolve();
+let dirtyPendingFlush = false;
+
+function resetIdbConn() {
+  idbConnPromise = null;
+}
+
 function idbOpen(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (idbConnPromise) return idbConnPromise;
+  idbConnPromise = new Promise<IDBDatabase>((resolve, reject) => {
     if (typeof indexedDB === "undefined") {
       reject(new Error("当前环境没有 IndexedDB"));
       return;
@@ -38,9 +48,25 @@ function idbOpen(): Promise<IDBDatabase> {
     req.onupgradeneeded = () => {
       if (!req.result.objectStoreNames.contains("kv")) req.result.createObjectStore("kv");
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("IndexedDB 打开失败"));
+    req.onsuccess = () => {
+      const conn = req.result;
+      conn.onclose = () => resetIdbConn();
+      conn.onversionchange = () => {
+        try {
+          conn.close();
+        } catch {
+          /* noop */
+        }
+        resetIdbConn();
+      };
+      resolve(conn);
+    };
+    req.onerror = () => {
+      resetIdbConn();
+      reject(req.error ?? new Error("IndexedDB 打开失败"));
+    };
   });
+  return idbConnPromise;
 }
 
 async function idbGet(key: string): Promise<Uint8Array | null> {
@@ -54,13 +80,19 @@ async function idbGet(key: string): Promise<Uint8Array | null> {
 }
 
 async function idbSet(key: string, value: Uint8Array): Promise<void> {
-  const idb = await idbOpen();
-  await new Promise<void>((resolve, reject) => {
-    const tx = idb.transaction("kv", "readwrite");
-    tx.objectStore("kv").put(value, key);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error("IndexedDB 写入失败"));
-  });
+  try {
+    const idb = await idbOpen();
+    await new Promise<void>((resolve, reject) => {
+      const tx = idb.transaction("kv", "readwrite");
+      tx.objectStore("kv").put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB 写入失败"));
+      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB 事务中止"));
+    });
+  } catch (e) {
+    resetIdbConn();
+    throw e;
+  }
 }
 
 /* ---------------- localStorage 兜底 ---------------- */
@@ -112,14 +144,27 @@ export async function initDb(): Promise<void> {
     throw new Error(`SQLite 引擎加载失败（wasm）：${(e as Error).message}`);
   }
 
-  // 2) 读旧数据：先 IndexedDB，再 localStorage
+  // 2) 读旧数据：若上次关闭前存在尚未落盘 IDB 的同步快照，优先恢复它；否则读 IndexedDB，再兜底 localStorage
   let saved: Uint8Array | null = null;
+  let pendingLs: Uint8Array | null = null;
   try {
-    saved = await idbGet(KEY);
+    if (typeof localStorage !== "undefined" && localStorage.getItem(LS_PENDING_KEY) === "1") {
+      pendingLs = lsGet();
+    }
+  } catch {
+    /* noop */
+  }
+  try {
+    const idbSaved = await idbGet(KEY);
     storageMode = "idb";
+    saved = pendingLs && pendingLs.length ? pendingLs : idbSaved;
+    if (!saved || !saved.length) {
+      const lsSaved = lsGet();
+      if (lsSaved && lsSaved.length) saved = lsSaved;
+    }
   } catch (e) {
     storageError = (e as Error).message;
-    saved = lsGet();
+    saved = pendingLs ?? lsGet();
     storageMode = saved ? "ls" : "memory";
   }
 
@@ -129,6 +174,19 @@ export async function initDb(): Promise<void> {
 
   // 3) 立刻落一次盘（失败不影响使用）
   await flush();
+}
+
+/** 同步快照落盘到 localStorage（窗口关闭/刷新前兜底，防止异步 IDB 来不及完成） */
+export function flushSyncFallback(): void {
+  if (!db) return;
+  try {
+    const data = db.export();
+    if (lsSet(data)) {
+      localStorage.setItem(LS_PENDING_KEY, "1");
+    }
+  } catch {
+    /* noop */
+  }
 }
 
 /** 清空本地数据库（重来） */
@@ -144,6 +202,7 @@ export async function wipeDb(): Promise<void> {
   } catch {
     /* noop */
   }
+  resetIdbConn();
   try {
     localStorage.removeItem(LS_KEY);
   } catch {
@@ -159,30 +218,47 @@ export function rawDb(): Database {
   return db;
 }
 
-/** 落盘：IndexedDB 失败自动退 localStorage；都失败就只留内存（不报错） */
+/** 落盘：串行合并刷新到 IndexedDB（并同步刷新 localStorage 兜底）；都失败就留内存（不报错） */
 export async function flush(): Promise<void> {
   if (!db) return;
-  const data = db.export();
+  dirtyPendingFlush = true;
+  flushChain = flushChain.then(async () => {
+    if (!db || !dirtyPendingFlush) return;
+    dirtyPendingFlush = false;
+    const data = db.export();
+    lsSet(data);
 
-  if (storageMode === "idb") {
-    try {
-      await idbSet(KEY, data);
-      return;
-    } catch (e) {
-      storageError = (e as Error).message;
+    if (storageMode === "idb") {
+      try {
+        await idbSet(KEY, data);
+        try {
+          localStorage.removeItem(LS_PENDING_KEY);
+        } catch {
+          /* noop */
+        }
+        return;
+      } catch (e) {
+        storageError = (e as Error).message;
+      }
     }
-  }
-  if (lsSet(data)) {
-    storageMode = "ls";
-    return;
-  }
-  storageMode = "memory";
+    if (lsSet(data)) {
+      storageMode = storageMode === "idb" ? "idb" : "ls";
+      return;
+    }
+    storageMode = "memory";
+  });
+  return flushChain;
 }
+
+function sanitizeParams(params: unknown[]): unknown[] {
+  return params.map((v) => (v === undefined ? null : typeof v === "number" && !Number.isFinite(v) ? 0 : v));
+}
+
 export function query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): T[] {
   const d = rawDb();
   const stmt = d.prepare(sql);
   try {
-    stmt.bind(params as never);
+    stmt.bind(sanitizeParams(params) as never);
     const out: T[] = [];
     while (stmt.step()) out.push(stmt.getAsObject() as T);
     return out;
@@ -195,7 +271,7 @@ export function run(sql: string, params: unknown[] = []): void {
   const d = rawDb();
   const stmt = d.prepare(sql);
   try {
-    stmt.bind(params as never);
+    stmt.bind(sanitizeParams(params) as never);
     stmt.step();
   } finally {
     stmt.free();

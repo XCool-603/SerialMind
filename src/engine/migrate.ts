@@ -7,10 +7,13 @@ CREATE TABLE IF NOT EXISTS product (
   tenant_id TEXT NOT NULL DEFAULT 'local',
   name TEXT NOT NULL,
   description TEXT,
+  default_header TEXT,
+  default_checksum TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   rev INTEGER NOT NULL DEFAULT 1,
-  deleted_at TEXT
+  deleted_at TEXT,
+  sort_order INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS subproduct (
@@ -23,7 +26,8 @@ CREATE TABLE IF NOT EXISTS subproduct (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   rev INTEGER NOT NULL DEFAULT 1,
-  deleted_at TEXT
+  deleted_at TEXT,
+  sort_order INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS role (
@@ -36,7 +40,8 @@ CREATE TABLE IF NOT EXISTS role (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   rev INTEGER NOT NULL DEFAULT 1,
-  deleted_at TEXT
+  deleted_at TEXT,
+  sort_order INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS protocol (
@@ -51,7 +56,8 @@ CREATE TABLE IF NOT EXISTS protocol (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   rev INTEGER NOT NULL DEFAULT 1,
-  deleted_at TEXT
+  deleted_at TEXT,
+  sort_order INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS case_item (
@@ -70,7 +76,8 @@ CREATE TABLE IF NOT EXISTS case_item (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   rev INTEGER NOT NULL DEFAULT 1,
-  deleted_at TEXT
+  deleted_at TEXT,
+  sort_order INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS suite (
@@ -84,7 +91,8 @@ CREATE TABLE IF NOT EXISTS suite (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   rev INTEGER NOT NULL DEFAULT 1,
-  deleted_at TEXT
+  deleted_at TEXT,
+  sort_order INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS rule (
@@ -103,7 +111,8 @@ CREATE TABLE IF NOT EXISTS rule (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   rev INTEGER NOT NULL DEFAULT 1,
-  deleted_at TEXT
+  deleted_at TEXT,
+  sort_order INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS app_meta (k TEXT PRIMARY KEY, v TEXT);
@@ -244,13 +253,13 @@ export function migrate(d: Database): void {
 
   // 老表如果有「新代码不填的 NOT NULL 列」，写入会失败 → 重建表
   const mustHave: Record<string, string[]> = {
-    product: ["id", "tenant_id", "name", "description", "default_header", "default_checksum", "created_at", "updated_at", "rev", "deleted_at"],
-    subproduct: ["id", "product_id", "tenant_id", "name", "protocol_id", "note", "created_at", "updated_at", "rev", "deleted_at"],
-    role: ["id", "subproduct_id", "tenant_id", "name", "address", "note", "created_at", "updated_at", "rev", "deleted_at"],
-    protocol: ["id", "product_id", "subproduct_id", "tenant_id", "name", "version", "pdl_json", "source_doc", "created_at", "updated_at", "rev", "deleted_at"],
-    case_item: ["id", "product_id", "subproduct_id", "role_id", "tenant_id", "name", "tags", "steps_json", "yaml", "data_source", "created_at", "updated_at", "rev", "deleted_at"],
-    suite: ["id", "product_id", "tenant_id", "name", "case_ids", "description", "tag", "created_at", "updated_at", "rev", "deleted_at"],
-    rule: ["id", "product_id", "subproduct_id", "tenant_id", "name", "icon", "icon_color", "trigger_text", "action_text", "enabled", "hits", "last_run", "created_at", "updated_at", "rev", "deleted_at"],
+    product: ["id", "tenant_id", "name", "description", "default_header", "default_checksum", "created_at", "updated_at", "rev", "deleted_at", "sort_order"],
+    subproduct: ["id", "product_id", "tenant_id", "name", "protocol_id", "note", "created_at", "updated_at", "rev", "deleted_at", "sort_order"],
+    role: ["id", "subproduct_id", "tenant_id", "name", "address", "note", "created_at", "updated_at", "rev", "deleted_at", "sort_order"],
+    protocol: ["id", "product_id", "subproduct_id", "tenant_id", "name", "version", "pdl_json", "source_doc", "created_at", "updated_at", "rev", "deleted_at", "sort_order"],
+    case_item: ["id", "product_id", "subproduct_id", "role_id", "tenant_id", "name", "tags", "steps_json", "yaml", "data_source", "actions_json", "config_json", "created_at", "updated_at", "rev", "deleted_at", "sort_order"],
+    suite: ["id", "product_id", "tenant_id", "name", "case_ids", "description", "tag", "created_at", "updated_at", "rev", "deleted_at", "sort_order"],
+    rule: ["id", "product_id", "subproduct_id", "tenant_id", "name", "icon", "icon_color", "trigger_text", "action_text", "enabled", "hits", "last_run", "created_at", "updated_at", "rev", "deleted_at", "sort_order"],
   };
 
   for (const [table, cols] of Object.entries(mustHave)) {
@@ -260,7 +269,14 @@ export function migrate(d: Database): void {
     const blocking = info.some(
       (i) => i.notnull === 1 && i.dflt === null && !cols.includes(i.name),
     );
-    if (blocking) rebuildTable(d, table, cols);
+    if (blocking) {
+      rebuildTable(d, table, cols);
+      if (table === "product") {
+        addCol("product", "default_header", "TEXT");
+        addCol("product", "default_checksum", "TEXT");
+      }
+      addCol(table, "sort_order", "INTEGER");
+    }
   }
 
   // 废弃的旧表

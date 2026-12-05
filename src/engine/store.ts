@@ -2,8 +2,8 @@ import { create } from "zustand";
 import { appendChecksum, applyProductDefaultsToProtocol, decodeFrame, encodeMessage, resolveFrameDecode, type TerminalMatchMode } from "./codec";
 import { BINARY_PROTOCOL, CRANE_PROTOCOL, RAW_PROTOCOL, templateById, type PdlProtocol } from "./pdl";
 import { parseHex, stringToBytes, toHex } from "./bytes";
-import { initDb } from "./db";
-import { appendRun, clearRunsTable, isEmpty, loadRuns, loadWorkspace, persist, uuid } from "./repo";
+import { initDb, flush, flushSyncFallback } from "./db";
+import { appendRun, clearRunsTable, isEmpty, loadRuns, loadWorkspace, saveWorkspace, uuid } from "./repo";
 import { loadHealth, saveHealth, loadHistory, pushHistory, clearHistory, type HealthRecord } from "./health";
 import { stepsToYaml } from "./yaml";
 import { runCase, runSuite, type RunnerHost } from "./runner";
@@ -350,10 +350,9 @@ const buckets: Record<string, Bucket> = {};
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
 export const useStore = create<State>((set, get) => {
-  const scheduleSave = () => {
-    if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      const s = get();
+  const buildWorkspacePayload = () => {
+    const s = get();
+    if (s.activeProductId) {
       buckets[s.activeProductId] = {
         subProducts: s.subProducts,
         roles: s.roles,
@@ -362,31 +361,76 @@ export const useStore = create<State>((set, get) => {
         cases: s.cases,
         suites: s.suites,
       };
-      const all = Object.values(buckets);
-      void persist({
-        products: s.products,
-        subProducts: all.flatMap((b) => b.subProducts),
-        roles: all.flatMap((b) => b.roles),
-        protocols: all.flatMap((b) => b.protocols).map((p) => ({
-          id: p.id,
-          productId: p.productId ?? s.activeProductId,
-          subProductId: p.subProductId ?? "",
-          name: p.name,
-          version: p.version,
-          pdlJson: JSON.stringify(p),
-        })),
-        cases: all.flatMap((b) => b.cases),
-        suites: all.flatMap((b) => b.suites),
-        rules: all.flatMap((b) => b.rules),
-      })
-        .then(() => {
+    }
+    const all = Object.values(buckets);
+    return {
+      products: s.products,
+      subProducts: all.flatMap((b) => b.subProducts),
+      roles: all.flatMap((b) => b.roles),
+      protocols: all.flatMap((b) => b.protocols).map((p) => ({
+        id: p.id,
+        productId: p.productId ?? s.activeProductId,
+        subProductId: p.subProductId ?? "",
+        name: p.name,
+        version: p.version,
+        pdlJson: JSON.stringify(p),
+      })),
+      cases: all.flatMap((b) => b.cases),
+      suites: all.flatMap((b) => b.suites),
+      rules: all.flatMap((b) => b.rules),
+    };
+  };
+
+  let unloadHooked = false;
+  const ensureUnloadHook = () => {
+    if (unloadHooked || typeof window === "undefined") return;
+    unloadHooked = true;
+    const syncFlushOnLeave = () => {
+      if (get().dbStatus !== "ready") return;
+      try {
+        saveWorkspace(buildWorkspacePayload());
+        flushSyncFallback();
+      } catch {
+        /* noop */
+      }
+    };
+    window.addEventListener("beforeunload", syncFlushOnLeave);
+    window.addEventListener("pagehide", syncFlushOnLeave);
+  };
+
+  const scheduleSave = () => {
+    ensureUnloadHook();
+    const sNow = get();
+    try {
+      if (sNow.activeProductId) localStorage.setItem("serialmind.activeProductId", sNow.activeProductId);
+      if (sNow.activeProtocolId) localStorage.setItem("serialmind.activeProtocolId", sNow.activeProtocolId);
+    } catch {
+      /* noop */
+    }
+    if (sNow.dbStatus !== "ready") return;
+    try {
+      // 1) 实时同步写入内存 SQLite，零延迟不丢修改
+      saveWorkspace(buildWorkspacePayload());
+    } catch (e) {
+      const errMsg = e instanceof Error ? e.message || e.name : String(e ?? "未知错误");
+      console.warn("[db] SQLite 写入失败", e);
+      set({ serialMsg: `保存失败：${errMsg}` });
+      return;
+    }
+
+    // 2) 异步合并落盘到 IndexedDB + localStorage 兜底，并防抖同步局域网快照
+    void flush()
+      .then(() => {
+        if (saveTimer) clearTimeout(saveTimer);
+        saveTimer = setTimeout(() => {
           void get().syncWorkspaceToLan();
-        })
-        .catch((e: Error) => {
-          console.warn("[db] 保存失败", e);
-          set({ serialMsg: `保存失败：${e?.message ?? "未知"}` });
-        });
-    }, 350);
+        }, 180);
+      })
+      .catch((e) => {
+        const errMsg = e instanceof Error ? e.message || e.name : String(e ?? "未知错误");
+        console.warn("[db] 持久化失败", e);
+        set({ serialMsg: `保存失败：${errMsg}` });
+      });
   };
 
   const host: RunnerHost = {
@@ -609,7 +653,15 @@ export const useStore = create<State>((set, get) => {
               serialMsg: `已载入：${fixedProtos.length} 协议 · ${fixedCases.length} 用例`,
             });
           } else {
-            const activeProductId = products[0].id;
+            let rememberedPid = "";
+            let rememberedProtoId = "";
+            try {
+              rememberedPid = localStorage.getItem("serialmind.activeProductId") ?? "";
+              rememberedProtoId = localStorage.getItem("serialmind.activeProtocolId") ?? "";
+            } catch {
+              /* noop */
+            }
+            const activeProductId = products.some((p) => p.id === rememberedPid) ? rememberedPid : products[0].id;
             for (const p of products) {
               const isFirst = p.id === activeProductId;
               buckets[p.id] = {
@@ -637,6 +689,7 @@ export const useStore = create<State>((set, get) => {
               activeRoleId: b.roles[0]?.id ?? "",
               protocols: b.protocols,
               activeProtocolId:
+                b.protocols.find((p) => p.id === rememberedProtoId)?.id ??
                 b.protocols.find((p) => p.id === sp?.protocolId)?.id ??
                 b.protocols.find((p) => p.subProductId === sp?.id)?.id ??
                 b.protocols[0]?.id ??

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "../engine/store";
 import { Icon, IC } from "../components/Icon";
 import { EmptyState } from "../components/Empty";
@@ -123,10 +123,29 @@ function BlurInput({
 }) {
   const [draft, setDraft] = useState(value);
   const [focused, setFocused] = useState(false);
+  const draftRef = useRef(draft);
+  const dirtyRef = useRef(false);
+  const commitRef = useRef(onCommit);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  commitRef.current = onCommit;
 
   useEffect(() => {
-    if (!focused) setDraft(value);
+    if (!focused) {
+      setDraft(value);
+      draftRef.current = value;
+      dirtyRef.current = false;
+    }
   }, [value, focused]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+      if (dirtyRef.current) {
+        dirtyRef.current = false;
+        commitRef.current(draftRef.current);
+      }
+    };
+  }, []);
 
   return (
     <input
@@ -139,13 +158,31 @@ function BlurInput({
       onFocus={() => {
         setFocused(true);
         setDraft(value);
+        draftRef.current = value;
+        dirtyRef.current = false;
         onFocusChange?.(true);
       }}
-      onChange={(e) => setDraft(e.target.value)}
+      onChange={(e) => {
+        const next = e.target.value;
+        setDraft(next);
+        draftRef.current = next;
+        dirtyRef.current = true;
+        if (timerRef.current) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => {
+          if (dirtyRef.current) {
+            dirtyRef.current = false;
+            commitRef.current(draftRef.current);
+          }
+        }, 180);
+      }}
       onBlur={() => {
+        if (timerRef.current) clearTimeout(timerRef.current);
         setFocused(false);
         onFocusChange?.(false);
-        onCommit(draft);
+        if (dirtyRef.current || draftRef.current !== value) {
+          dirtyRef.current = false;
+          onCommit(draftRef.current);
+        }
       }}
       onKeyDown={(e) => {
         if (e.key === "Enter") e.currentTarget.blur();
@@ -154,7 +191,7 @@ function BlurInput({
   );
 }
 
-/** 值输入框：输入过程完全自由不报错、不抢改，移出文本框或按回车才校验提交 */
+/** 值输入框：输入过程自由不抢光标，停顿 180ms / 移出 / 回车实时自动保存 */
 function FieldValueInput({
   field,
   onCommit,
@@ -165,9 +202,16 @@ function FieldValueInput({
   const formatted = formatFieldValue(field);
   const [draft, setDraft] = useState(formatted);
   const [focused, setFocused] = useState(false);
+  const draftRef = useRef(draft);
+  const dirtyRef = useRef(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    if (!focused) setDraft(formatted);
+    if (!focused) {
+      setDraft(formatted);
+      draftRef.current = formatted;
+      dirtyRef.current = false;
+    }
   }, [formatted, focused]);
 
   const applyDraft = (raw: string) => {
@@ -196,23 +240,51 @@ function FieldValueInput({
       if (Number.isFinite(num)) onCommit({ value: num, hex: undefined });
     }
   };
+  const applyRef = useRef(applyDraft);
+  applyRef.current = applyDraft;
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+      if (dirtyRef.current) {
+        dirtyRef.current = false;
+        applyRef.current(draftRef.current);
+      }
+    };
+  }, []);
 
   return (
     <input
       className="cell-input"
       value={focused ? draft : formatted}
-      title={field.valueFormat === "hex" ? "十六进制填写（移出或回车生效）" : "十进制、0x十六进制或字节串（移出或回车生效）"}
+      title={field.valueFormat === "hex" ? "十六进制填写（自动实时保存，移出或回车确认）" : "十进制、0x十六进制或字节串（自动实时保存，移出或回车确认）"}
       placeholder={field.valueFormat === "hex" ? "0A" : "0 / 0x1F / DE 21"}
       onFocus={() => {
         setFocused(true);
         setDraft(formatted);
+        draftRef.current = formatted;
+        dirtyRef.current = false;
       }}
       onChange={(e) => {
-        setDraft(e.target.value);
+        const next = e.target.value;
+        setDraft(next);
+        draftRef.current = next;
+        dirtyRef.current = true;
+        if (timerRef.current) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => {
+          if (dirtyRef.current) {
+            dirtyRef.current = false;
+            applyRef.current(draftRef.current);
+          }
+        }, 180);
       }}
       onBlur={() => {
+        if (timerRef.current) clearTimeout(timerRef.current);
         setFocused(false);
-        applyDraft(draft);
+        if (dirtyRef.current || draftRef.current !== formatted) {
+          dirtyRef.current = false;
+          applyDraft(draftRef.current);
+        }
       }}
       onKeyDown={(e) => {
         if (e.key === "Enter") {

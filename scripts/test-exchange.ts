@@ -152,4 +152,18 @@ assert.equal(bad1.ok, false);
 const bad2 = parseImportPayload('{"foo": 123}');
 assert.equal(bad2.ok, false);
 
-console.log("[test-exchange] OK: export/import bundle, UUID remap merge, replace, and single protocol tests passed.");
+// 6. migrate() 对老表（含 NOT NULL 列）重建后必须保留 default_header / default_checksum / sort_order
+import initSqlJs from "sql.js";
+import { migrate, hasColumn } from "../src/engine/migrate";
+
+const SQL = await initSqlJs();
+const d = new SQL.Database();
+d.run(`CREATE TABLE product (id TEXT PRIMARY KEY, legacy_req TEXT NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'local', name TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 1, deleted_at TEXT)`);
+d.run(`INSERT INTO product (id, legacy_req, name, created_at, updated_at) VALUES ('p1', 'old', '产品1', '2025-01-01', '2025-01-01')`);
+migrate(d);
+assert.equal(hasColumn(d, "product", "default_header"), true);
+assert.equal(hasColumn(d, "product", "default_checksum"), true);
+assert.equal(hasColumn(d, "product", "sort_order"), true);
+d.close();
+
+console.log("[test-exchange] OK: export/import bundle, UUID remap merge, replace, and migrate persistence passed.");

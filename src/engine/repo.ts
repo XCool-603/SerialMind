@@ -136,55 +136,76 @@ export function isEmpty(): boolean {
 
 /* ---------------- 写入（整体覆盖，数据量小、事务保证原子） ---------------- */
 
+function dedupById<T extends { id?: string }>(items: T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of items) {
+    const id = item?.id ? String(item.id) : uuid();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(item.id === id ? item : { ...item, id });
+  }
+  return out;
+}
+
 export function saveWorkspace(w: Workspace): void {
   const now = utcNow();
+  const products = dedupById(w.products ?? []);
+  const subProducts = dedupById(w.subProducts ?? []);
+  const roles = dedupById(w.roles ?? []);
+  const protocols = dedupById(w.protocols ?? []);
+  const cases = dedupById(w.cases ?? []);
+  const suites = dedupById(w.suites ?? []);
+  const rules = dedupById(w.rules ?? []);
+  const fallbackPid = products[0]?.id ?? "";
+
   tx(() => {
     exec(
       `DELETE FROM product; DELETE FROM subproduct; DELETE FROM role; DELETE FROM protocol;
        DELETE FROM case_item; DELETE FROM suite; DELETE FROM rule;`,
     );
 
-    for (const p of w.products) {
+    products.forEach((p, idx) => {
       run(`INSERT INTO product (id, tenant_id, name, description, default_header, default_checksum, created_at, updated_at, rev, sort_order) VALUES (?,?,?,?,?,?,?,?,1,?)`, [
         p.id,
         TENANT,
-        p.name,
+        p.name ?? "默认工作区",
         p.description ?? null,
         p.defaultHeader ?? null,
         p.defaultChecksum ?? null,
         now,
         now,
-        w.products.indexOf(p),
+        idx,
       ]);
-    }
+    });
 
-    for (const sp of w.subProducts) {
+    subProducts.forEach((sp, idx) => {
       run(
         `INSERT INTO subproduct (id, product_id, tenant_id, name, protocol_id, note, created_at, updated_at, rev, sort_order)
          VALUES (?,?,?,?,?,?,?,?,1,?)`,
-        [sp.id, sp.productId, TENANT, sp.name, sp.protocolId, sp.note ?? null, now, now, w.subProducts.indexOf(sp)],
+        [sp.id, sp.productId ?? fallbackPid, TENANT, sp.name ?? "", sp.protocolId ?? "", sp.note ?? null, now, now, idx],
       );
-    }
+    });
 
-    for (const r of w.roles) {
+    roles.forEach((r, idx) => {
       run(
         `INSERT INTO role (id, subproduct_id, tenant_id, name, address, note, created_at, updated_at, rev, sort_order)
          VALUES (?,?,?,?,?,?,?,?,1,?)`,
-        [r.id, r.subProductId, TENANT, r.name, r.address, r.note ?? null, now, now, w.roles.indexOf(r)],
+        [r.id, r.subProductId ?? "", TENANT, r.name ?? "", Number(r.address ?? 0) || 0, r.note ?? null, now, now, idx],
       );
-    }
+    });
 
-    for (const p of w.protocols) {
+    protocols.forEach((p, idx) => {
       run(
         `INSERT INTO protocol (id, product_id, subproduct_id, tenant_id, name, version, pdl_json, source_doc, created_at, updated_at, rev, sort_order)
          VALUES (?,?,?,?,?,?,?,?,?,?,1,?)`,
-        [p.id, p.productId, p.subProductId, TENANT, p.name, p.version, p.pdlJson, null, now, now, w.protocols.indexOf(p)],
+        [p.id, p.productId ?? fallbackPid, p.subProductId ?? "", TENANT, p.name ?? "未命名协议", p.version ?? "v1", p.pdlJson ?? "{}", null, now, now, idx],
       );
-    }
+    });
 
-    for (const c of w.cases) {
-      const sub = w.subProducts.find((s) => s.id === c.subProductId);
-      const pid = c.productId || sub?.productId || w.products[0]?.id || "";
+    cases.forEach((c, idx) => {
+      const sub = subProducts.find((s) => s.id === c.subProductId);
+      const pid = c.productId || sub?.productId || fallbackPid;
       const cfg = {
         repeat: c.repeat,
         intervalMs: c.intervalMs,
@@ -201,55 +222,55 @@ export function saveWorkspace(w: Workspace): void {
         [
           c.id,
           pid,
-          c.subProductId,
-          c.roleId,
+          c.subProductId ?? "",
+          c.roleId ?? "",
           TENANT,
-          c.name,
-          JSON.stringify(c.tags),
-          JSON.stringify(c.steps),
-          c.yaml,
+          c.name ?? "未命名用例",
+          JSON.stringify(c.tags ?? []),
+          JSON.stringify(c.steps ?? []),
+          c.yaml ?? "",
           c.dataDriven ?? null,
           JSON.stringify(c.actions ?? []),
           JSON.stringify(cfg),
           now,
           now,
-          w.cases.indexOf(c),
+          idx,
         ],
       );
-    }
+    });
 
-    for (const s of w.suites) {
+    suites.forEach((s, idx) => {
       run(
         `INSERT INTO suite (id, product_id, tenant_id, name, case_ids, description, tag, created_at, updated_at, rev, sort_order)
          VALUES (?,?,?,?,?,?,?,?,?,1,?)`,
-        [s.id, s.productId, TENANT, s.name, JSON.stringify([]), s.desc, s.tag ?? null, now, now, w.suites.indexOf(s)],
+        [s.id, s.productId ?? fallbackPid, TENANT, s.name ?? "", JSON.stringify([]), s.desc ?? "", s.tag ?? null, now, now, idx],
       );
-    }
+    });
 
-    for (const r of w.rules) {
-      const sub = w.subProducts.find((s) => s.id === r.subProductId);
+    rules.forEach((r, idx) => {
+      const sub = subProducts.find((s) => s.id === r.subProductId);
       run(
         `INSERT INTO rule (id, product_id, subproduct_id, tenant_id, name, icon, icon_color, trigger_text, action_text, enabled, hits, last_run, created_at, updated_at, rev, sort_order)
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)`,
         [
           r.id,
-          sub?.productId ?? "",
-          r.subProductId,
+          sub?.productId ?? fallbackPid,
+          r.subProductId ?? "",
           TENANT,
-          r.name,
-          r.icon,
-          r.iconColor,
-          r.trigger,
-          r.action,
+          r.name ?? "",
+          r.icon ?? "\uF215",
+          r.iconColor ?? "var(--green)",
+          r.trigger ?? "",
+          r.action ?? "",
           r.enabled ? 1 : 0,
-          r.hits,
-          r.lastRun,
+          Number(r.hits ?? 0) || 0,
+          r.lastRun ?? "—",
           now,
           now,
-          w.rules.indexOf(r),
+          idx,
         ],
       );
-    }
+    });
   });
 }
 
