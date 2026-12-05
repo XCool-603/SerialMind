@@ -7,6 +7,7 @@
  * 支持：帧头对齐、长度字段、定长、分隔符、静默间隔（由外部定时 flush）
  */
 import { readBigEndian } from "./bytes";
+import { detectMessage } from "./codec";
 import { messageLength, type PdlProtocol } from "./pdl";
 
 function hexToBytes(hex?: string): number[] {
@@ -139,7 +140,8 @@ export class FrameSplitter {
     const msg = proto.messages[0];
 
     if (framing.mode === "fixed") {
-      const len = messageLength(msg);
+      const targetMsg = proto.messages.length > 1 ? detectMessage(proto, this.buf) : msg;
+      const len = messageLength(targetMsg);
       return len > 0 ? len : null;
     }
 

@@ -8,6 +8,10 @@ export interface ProductItem {
   id: string;
   name: string;
   description?: string;
+  /** 该产品默认帧头（十六进制，如 "CA 35" / "DE 21"） */
+  defaultHeader?: string;
+  /** 该产品默认校验算法 */
+  defaultChecksum?: import("./crc").ChecksumAlgorithm;
 }
 
 /** 兼容旧版数据模型 */

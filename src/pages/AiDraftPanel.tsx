@@ -50,6 +50,7 @@ export function AiDraftPanel() {
     toggleAi,
     applyDraft,
     protocols,
+    products,
     activeProductId,
     createCase,
     updateCase,
@@ -59,6 +60,8 @@ export function AiDraftPanel() {
     createProtocol,
     updateProtocol,
   } = useStore();
+  const activeProduct = products.find((p) => p.id === activeProductId) ?? products[0];
+  const aiOpts = { defaultHeader: activeProduct?.defaultHeader, defaultChecksum: activeProduct?.defaultChecksum };
 
   const [mode, setMode] = useState<AiMode>("case");
 
@@ -151,7 +154,7 @@ export function AiDraftPanel() {
     setBusy(true);
     setDraftMsgIdx(0);
     try {
-      setDraft(localDraft(doc));
+      setDraft(localDraft(doc, aiOpts));
     } catch (e) {
       setErr((e as Error).message);
     } finally {
@@ -166,7 +169,7 @@ export function AiDraftPanel() {
     if (!cfg.apiKey.trim()) {
       setShowCfg(true);
       try {
-        const fallback = localDraft(doc);
+        const fallback = localDraft(doc, aiOpts);
         setDraft(fallback);
         setErr("未配置 DeepSeek API Key，请在上方设置中填写 Key；已先用本地规则为您智能解析");
       } catch {
@@ -178,10 +181,10 @@ export function AiDraftPanel() {
     setBusy(true);
     try {
       saveAiConfig(cfg);
-      const remote = await remoteDraft(doc, cfg);
+      const remote = await remoteDraft(doc, cfg, aiOpts);
       let chosen = remote;
       try {
-        const local = localDraft(doc);
+        const local = localDraft(doc, aiOpts);
         const remoteCount = (remote.protocols?.length ?? 1) * (remote.protocol.messages.length || 1);
         const localCount = (local.protocols?.length ?? 1) * (local.protocol.messages.length || 1);
         const localBetter =
@@ -198,7 +201,7 @@ export function AiDraftPanel() {
     } catch (e) {
       setErr(`DeepSeek 调用失败：${(e as Error).message}，已自动回退本地规则抽取`);
       try {
-        setDraft(localDraft(doc));
+        setDraft(localDraft(doc, aiOpts));
       } catch {
         /* noop */
       }

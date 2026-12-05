@@ -291,11 +291,14 @@ export function TerminalPage() {
     sendBytes,
     resetCounters,
     protocols,
+    products,
+    activeProductId,
     activeProtocolId,
     setActiveProtocol,
     createProtocol,
     updateProtocol,
   } = useStore();
+  const activeProduct = products.find((p) => p.id === activeProductId) ?? products[0];
 
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const [frameQuery, setFrameQuery] = useState("");
@@ -499,7 +502,7 @@ export function TerminalPage() {
           ? toHex(pickedFrame.bytes)
           : sendHex || (latestFrame ? toHex(latestFrame.bytes) : "");
     const autoBytes = parseHex(autoHex);
-    const autoSplit = autoBytes.length ? autoSplitHexFields(autoBytes) : null;
+    const autoSplit = autoBytes.length ? autoSplitHexFields(autoBytes, activeProduct?.defaultHeader) : null;
     const inferredDir: ProtocolDirection =
       seedDir ?? (pickedFrame ? pickedFrame.dir : sendHex ? "tx" : latestFrame?.dir ?? "tx");
     setQpName(`协议${protocols.length + 1}`);
@@ -507,7 +510,7 @@ export function TerminalPage() {
     setQpMode(autoHex ? "fromHex" : "template");
     setQpTpl("plc");
     setQpSplit("");
-    setQpPrefix(autoSplit?.prefix ?? "");
+    setQpPrefix(autoSplit?.prefix ?? activeProduct?.defaultHeader ?? "");
     setQpDir(inferredDir);
     setQuickProtoOpen(true);
   };
@@ -558,8 +561,8 @@ export function TerminalPage() {
     let out: PdlField[] = [];
     let autoRes: ReturnType<typeof autoSplitHexFields> | null = null;
     if (parts.length === 0) {
-      // 留空时自动智能拆分为帧头/长度/命令/数据/校验字段，不再生成整帧块
-      autoRes = autoSplitHexFields(bytes);
+      // 留空时自动智能拆分为帧头/长度/命令/数据/校验字段，优先沿用输入帧头或产品默认帧头
+      autoRes = autoSplitHexFields(bytes, qpPrefix.trim() || activeProduct?.defaultHeader);
       out = autoRes.fields;
     } else {
       let off = 0;
@@ -1568,7 +1571,7 @@ export function TerminalPage() {
                   <div className="field-line">
                     <span className="k" style={{ width: 82 }}>帧头HEX</span>
                     <span className="input-box" style={{ flex: 1 }}>
-                      <input value={qpPrefix} onChange={(e) => setQpPrefix(e.target.value)} placeholder="可选，如 AA 55" />
+                      <input value={qpPrefix} onChange={(e) => setQpPrefix(e.target.value)} placeholder={activeProduct?.defaultHeader ? `产品默认 ${activeProduct.defaultHeader}` : "可选，如 AA 55"} />
                     </span>
                   </div>
                   <div style={{ fontSize: 10, color: "var(--t3)", background: "var(--bg-panel-2)", padding: "8px 10px", borderRadius: 6, border: "1px solid var(--line-3)", display: "flex", flexDirection: "column", gap: 6 }}>
@@ -1609,7 +1612,7 @@ export function TerminalPage() {
                           </>
                         );
                       }
-                      const autoRes = autoSplitHexFields(bs);
+                      const autoRes = autoSplitHexFields(bs, qpPrefix.trim() || activeProduct?.defaultHeader);
                       return (
                         <>
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>

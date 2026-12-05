@@ -1,7 +1,7 @@
 import { create } from "zustand";
-import { appendChecksum, decodeFrame, encodeMessage, matchBestProtocol } from "./codec";
+import { appendChecksum, applyProductDefaultsToProtocol, decodeFrame, encodeMessage, matchBestProtocol } from "./codec";
 import { BINARY_PROTOCOL, CRANE_PROTOCOL, RAW_PROTOCOL, templateById, type PdlProtocol } from "./pdl";
-import { parseHex, stringToBytes } from "./bytes";
+import { parseHex, stringToBytes, toHex } from "./bytes";
 import { initDb } from "./db";
 import { appendRun, clearRunsTable, isEmpty, loadRuns, loadWorkspace, persist, uuid } from "./repo";
 import { loadHealth, saveHealth, loadHistory, pushHistory, clearHistory, type HealthRecord } from "./health";
@@ -188,7 +188,8 @@ interface State {
   sendBytes: (bytes: number[], source?: Source) => Promise<void>;
   tickRules: () => void;
 
-  createProduct: (name: string) => void;
+  createProduct: (name: string, opts?: { defaultHeader?: string; defaultChecksum?: import("./crc").ChecksumAlgorithm }) => void;
+  updateProduct: (id: string, patch: Partial<Pick<ProductItem, "name" | "description" | "defaultHeader" | "defaultChecksum">>) => void;
   renameProduct: (id: string, name: string) => void;
   deleteProduct: (id: string) => void;
   switchProduct: (id: string) => void;
@@ -825,16 +826,34 @@ export const useStore = create<State>((set, get) => {
     },
 
     /* ---------- 产品 ---------- */
-    createProduct: (name) => {
+    createProduct: (name, opts) => {
       const id = uuid();
+      const hdrBytes = parseHex(opts?.defaultHeader ?? "");
+      const defaultHeader = hdrBytes.length ? toHex(hdrBytes) : undefined;
+      const defaultChecksum = opts?.defaultChecksum || undefined;
       buckets[id] = emptyBucket();
       buckets[id].suites = [
         { id: uuid(), productId: id, name: "冒烟", count: 0, desc: "带「冒烟」标签的用例", tag: "冒烟" },
         { id: uuid(), productId: id, name: "全量回归", count: 0, desc: "该产品全部用例" },
       ];
-      set((s) => ({ products: [...s.products, { id, name }] }));
+      set((s) => ({ products: [...s.products, { id, name, defaultHeader, defaultChecksum }] }));
       get().switchProduct(id);
-      set({ serialMsg: `已创建产品「${name}」` });
+      set({ serialMsg: defaultHeader ? `已创建产品「${name}」（默认帧头 ${defaultHeader}）` : `已创建产品「${name}」` });
+      scheduleSave();
+    },
+    updateProduct: (id, patch) => {
+      set((s) => ({
+        products: s.products.map((p) => {
+          if (p.id !== id) return p;
+          const next = { ...p, ...patch };
+          if (patch.defaultHeader !== undefined) {
+            const b = parseHex(patch.defaultHeader);
+            next.defaultHeader = b.length ? toHex(b) : undefined;
+          }
+          return next;
+        }),
+        serialMsg: patch.defaultHeader !== undefined ? "已更新产品默认帧头与配置" : "产品配置已保存",
+      }));
       scheduleSave();
     },
     renameProduct: (id, name) => {
@@ -1108,8 +1127,9 @@ export const useStore = create<State>((set, get) => {
     createProtocol: (name, templateId) => {
       const s = get();
       const spId = s.activeSubProductId || s.subProducts[0]?.id || "";
+      const activeProd = s.products.find((pr) => pr.id === s.activeProductId);
       const tpl = templateById(templateId || "plc");
-      const p: PdlProtocol = {
+      const rawProto: PdlProtocol = {
         ...tpl.make(),
         id: uuid(),
         name,
@@ -1118,11 +1138,19 @@ export const useStore = create<State>((set, get) => {
         subProductId: spId,
         updatedAt: "刚刚",
       };
+      const p = applyProductDefaultsToProtocol(
+        rawProto,
+        activeProd?.defaultHeader,
+        activeProd?.defaultChecksum,
+        templateId || "plc",
+      );
       set({
         protocols: [p, ...s.protocols],
         activeProtocolId: p.id,
         subProducts: s.subProducts.map((x) => (x.id === spId ? { ...x, protocolId: p.id } : x)),
-        serialMsg: `已新建协议「${name}」（${tpl.label}）`,
+        serialMsg: p.framing.prefix
+          ? `已新建协议「${name}」（${tpl.label} · 帧头 ${p.framing.prefix}）`
+          : `已新建协议「${name}」（${tpl.label}）`,
       });
       scheduleSave();
       return p.id;

@@ -4,6 +4,7 @@
  */
 import { useStore } from "../engine/store";
 import { PROTOCOL_TEMPLATES } from "../engine/pdl";
+import { CHECKSUM_ALGORITHMS, type ChecksumAlgorithm } from "../engine/crc";
 import type { CaseItem, CaseStep, ProductItem, RoleItem, RuleItem, SubProductItem, SuiteItem } from "../engine/types";
 
 const s = () => useStore.getState();
@@ -26,7 +27,63 @@ function prompt(title: string, label: string, value: string, okText: string, onO
 
 /* ---------------- 工作区 ---------------- */
 export function newProduct() {
-  prompt("新建工作区", "工作区名称", "", "创建", (name) => s().createProduct(name), "用工作区隔离不同项目或设备的协议与测试用例。");
+  s().openDialog({
+    kind: "form",
+    title: "新建工作区（产品）",
+    desc: "不同产品帧头各不相同，可在创建时直接指定默认帧头与校验算法；后续新建协议和 AI 抽取会自动优先沿用。",
+    fields: [
+      { key: "name", label: "产品名称", value: "", placeholder: "例如：操作控制板 V2" },
+      { key: "defaultHeader", label: "默认帧头 (HEX)", value: "", placeholder: "可选，如 CA 35 / DE 21 / AA 55" },
+      {
+        key: "defaultChecksum",
+        label: "默认校验算法",
+        type: "select",
+        value: "",
+        options: [
+          { value: "", label: "不指定（沿用各模板默认值）" },
+          ...CHECKSUM_ALGORITHMS.map((a) => ({ value: a, label: a })),
+        ],
+      },
+    ],
+    okText: "创建",
+    onOk: (v) => {
+      const name = v.name?.trim();
+      if (!name) return;
+      s().createProduct(name, {
+        defaultHeader: v.defaultHeader?.trim() || undefined,
+        defaultChecksum: (v.defaultChecksum || undefined) as ChecksumAlgorithm | undefined,
+      });
+    },
+  });
+}
+export function editProductDefaults(p: ProductItem) {
+  s().openDialog({
+    kind: "form",
+    title: `产品默认帧头与校验 · ${p.name}`,
+    desc: "每个产品的帧头都不一样：设置默认帧头后，在本产品下「新建协议」「从报文拆分」「AI 抽取」都会自动按此帧头处理。",
+    fields: [
+      { key: "name", label: "产品名称", value: p.name },
+      { key: "defaultHeader", label: "默认帧头 (HEX)", value: p.defaultHeader ?? "", placeholder: "如 CA 35 / DE 21 / AA 55（留空不预设）" },
+      {
+        key: "defaultChecksum",
+        label: "默认校验算法",
+        type: "select",
+        value: p.defaultChecksum ?? "",
+        options: [
+          { value: "", label: "不指定（沿用各模板默认值）" },
+          ...CHECKSUM_ALGORITHMS.map((a) => ({ value: a, label: a })),
+        ],
+      },
+    ],
+    okText: "保存默认配置",
+    onOk: (v) => {
+      s().updateProduct(p.id, {
+        name: v.name?.trim() || p.name,
+        defaultHeader: v.defaultHeader?.trim() ?? "",
+        defaultChecksum: (v.defaultChecksum || undefined) as ChecksumAlgorithm | undefined,
+      });
+    },
+  });
 }
 export function renameProduct(p: ProductItem) {
   prompt("重命名工作区", "工作区名称", p.name, "保存", (name) => s().renameProduct(p.id, name));

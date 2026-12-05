@@ -7,7 +7,7 @@
  *  2) 远程模型（OpenAI 兼容）：把文档丢给模型，要求返回同构 JSON，再走同一套校验器
  * 无论走哪条，产物都要过 Validator：字段连续性、长度自洽、样例帧 round-trip、校验算法穷举。
  */
-import { roundTrip, detectChecksum, encodeMessage, detectMessage } from "./codec";
+import { roundTrip, detectChecksum, encodeMessage, detectMessage, inferFramingFromFields, applyProductDefaultsToProtocol } from "./codec";
 import { BINARY_PROTOCOL, CRANE_PROTOCOL, messageLength, type PdlField, type PdlMessage, type PdlProtocol } from "./pdl";
 import { parseHex, toHex } from "./bytes";
 import type { ChecksumAlgorithm } from "./crc";
@@ -772,7 +772,12 @@ function extractTsvMessages(text: string): { msgs: PdlMessage[]; groups: TsvGrou
   return msgs.length ? { msgs, groups } : null;
 }
 
-export function localDraft(text: string): DraftResult {
+export interface AiDraftOptions {
+  defaultHeader?: string;
+  defaultChecksum?: ChecksumAlgorithm;
+}
+
+export function localDraft(text: string, opts?: AiDraftOptions): DraftResult {
   const sample = extractSample(text);
 
   // 多报文表格（Excel / 带引号或空格粘贴）：按「数据头」自动拆成多个协议/报文
@@ -788,7 +793,7 @@ export function localDraft(text: string): DraftResult {
     let idx = 0;
     for (const [head, list] of byHead) {
       const grp = tsv.groups.find((g) => g.head === head);
-      const alg = grp?.checksumAlg ?? "ADD8";
+      const alg = grp?.checksumAlg ?? opts?.defaultChecksum ?? "ADD8";
       const dirTxt = `${grp?.dir ?? ""} ${list.map((m) => m.name).join(" ")}`;
       const isRx = /应答|回复|上报|反馈|响应|控制板\s*[→>-]+\s*CSVS/i.test(dirTxt);
       const isTx = /请求|下发|设定|控制|CSVS\s*[→>-]+\s*/i.test(dirTxt) && !isRx;
@@ -798,6 +803,7 @@ export function localDraft(text: string): DraftResult {
         name: grp?.dir ? grp.dir.replace(/\s*->\s*/g, " → ").trim() : `协议 ${head}`,
         version: "v1",
         direction: isRx ? "rx" : isTx ? "tx" : "both",
+        framing: inferFramingFromFields(list[0].fields, opts?.defaultHeader),
         checksum: { algorithm: alg, from: 0, to: "len-1", endian: "little" },
         messages: list,
         sampleFrame: sample.length ? toHex(sample) : "",
@@ -829,14 +835,16 @@ export function localDraft(text: string): DraftResult {
   }
 
   if (!fields || fields.length < 2) {
-    // 完全无法抽取时，给出可编辑的骨架，而不是瞎编字段
-    fields = [
-      { id: "header", name: "header", type: "uint", size: 2, offset: 0, value: 0xaa55, expect: 0xaa55, desc: "帧头（待确认）" },
-      { id: "len", name: "len", type: "uint", size: 1, offset: 2, value: sample.length || 8, desc: "帧长度（待确认）" },
-      { id: "cmd", name: "cmd", type: "uint", size: 1, offset: 3, value: 1, desc: "命令字（待确认）" },
+    // 完全无法抽取时，给出可编辑的骨架（优先沿用当前产品的自定义默认帧头）
+    const defHdr = parseHex(opts?.defaultHeader ?? "");
+    const hdrHex = defHdr.length ? toHex(defHdr) : "AA 55";
+    fields = normalizeOffsets([
+      { id: "header", name: "header", type: "bytes", size: defHdr.length || 2, offset: 0, hex: hdrHex, desc: defHdr.length ? "帧头（产品默认）" : "帧头（待确认）" },
+      { id: "len", name: "len", type: "uint", size: 1, offset: 2, value: sample.length || 8, auto: "frameLength", desc: "帧长度（待确认）" },
+      { id: "cmd", name: "cmd", type: "uint", size: 1, offset: 3, value: 1, valueFormat: "hex", desc: "命令字（待确认）" },
       { id: "data", name: "data", type: "bytes", size: 0, offset: 4, sizeExpr: "len - 5", desc: "数据域（变长，待确认）" },
       { id: "sum", name: "sum", type: "crc", size: 1, offset: 0, offsetExpr: "len - 1", desc: "校验（待确认）" },
-    ];
+    ]);
   } else {
     fields = normalizeOffsets(fields);
     // 若样例帧存在且末尾 2 字节像校验，补一个 crc 字段
@@ -852,16 +860,20 @@ export function localDraft(text: string): DraftResult {
   }
 
   const msg: PdlMessage = { id: "status", name: "状态上报", fields };
-  const protocol: PdlProtocol = {
+  let protocol: PdlProtocol = {
     ...BINARY_PROTOCOL,
     id: `draft-${Date.now()}`,
     name: "AI 草稿协议",
     version: "v1",
-    checksum: { algorithm: "CRC16/MODBUS", from: 0, to: "len-2", endian: "little" },
+    framing: inferFramingFromFields(fields, opts?.defaultHeader),
+    checksum: { algorithm: opts?.defaultChecksum ?? "CRC16/MODBUS", from: 0, to: "len-2", endian: "little" },
     messages: [msg],
     sampleFrame: sample.length ? toHex(sample) : "",
     updatedAt: "刚刚",
   };
+  if (opts?.defaultHeader && !fields.some((f) => f.offset === 0 && f.hex)) {
+    protocol = applyProductDefaultsToProtocol(protocol, opts.defaultHeader, opts.defaultChecksum);
+  }
 
   const result = validateDraft(protocol, sample);
   const issues = [...result.issues];
@@ -1192,10 +1204,11 @@ function mapRemoteFields(raw: RemoteRawField[] | undefined, fallbackLen: number,
   );
 }
 
-export async function remoteDraft(text: string, cfg: AiConfig): Promise<DraftResult> {
+export async function remoteDraft(text: string, cfg: AiConfig, opts?: AiDraftOptions): Promise<DraftResult> {
+  const hdrHint = opts?.defaultHeader ? `\n- 当前产品配置的默认帧头为 ${opts.defaultHeader}，若文档未显式写其它帧头可优先使用它` : "";
   const messages = [
     { role: "system", content: SYSTEM_PROMPT },
-    { role: "user", content: `${SYSTEM_PROMPT}\n${frameHints(text)}\n=== 待解析文档开始 ===\n${text.slice(0, 12000)}\n=== 待解析文档结束 ===\n\n现在请直接输出 JSON（只输出 JSON 对象本身，不要 Markdown、不要解释、不要提问）。` },
+    { role: "user", content: `${SYSTEM_PROMPT}\n${frameHints(text)}${hdrHint}\n=== 待解析文档开始 ===\n${text.slice(0, 12000)}\n=== 待解析文档结束 ===\n\n现在请直接输出 JSON（只输出 JSON 对象本身，不要 Markdown、不要解释、不要提问）。` },
   ];
   const picked = await chatJson(cfg, messages);
   if (!picked.value) throw new Error(picked.error ?? "模型返回无法解析");
@@ -1215,7 +1228,7 @@ export async function remoteDraft(text: string, cfg: AiConfig): Promise<DraftRes
   if (Array.isArray(parsed.protocols) && parsed.protocols.length > 0) {
     protos = parsed.protocols.map((rp, idx) => {
       const flds = mapRemoteFields(rp.fields, sample.length, parsed.protocols!.length > 1);
-      const alg = (rp.checksum?.algorithm || parsed.checksum?.algorithm || "ADD8") as ChecksumAlgorithm;
+      const alg = (rp.checksum?.algorithm || parsed.checksum?.algorithm || opts?.defaultChecksum || "ADD8") as ChecksumAlgorithm;
       const dirHint = rp.name || "";
       const isRx = /应答|回复|上报|反馈|响应|控制板\s*[→>-]+\s*CSVS/i.test(dirHint);
       const isTx = /请求|下发|设定|控制|CSVS\s*[→>-]+\s*/i.test(dirHint) && !isRx;
@@ -1225,6 +1238,7 @@ export async function remoteDraft(text: string, cfg: AiConfig): Promise<DraftRes
         name: rp.name || `AI 协议 ${idx + 1}`,
         version: "v1",
         direction: isRx ? "rx" : isTx ? "tx" : "both",
+        framing: inferFramingFromFields(flds, opts?.defaultHeader),
         checksum: { algorithm: alg, from: 0, to: "len-1", endian: "little" },
         messages: [{ id: `m${idx}`, name: rp.name || `报文 ${idx + 1}`, fields: flds }],
         sampleFrame: sample.length ? toHex(sample) : "",
@@ -1232,32 +1246,35 @@ export async function remoteDraft(text: string, cfg: AiConfig): Promise<DraftRes
       };
     });
   } else if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
-    const alg = (parsed.checksum?.algorithm || "ADD8") as ChecksumAlgorithm;
+    const alg = (parsed.checksum?.algorithm || opts?.defaultChecksum || "ADD8") as ChecksumAlgorithm;
+    const msgs = parsed.messages.map((rm, idx) => ({
+      id: `m${idx}`,
+      name: rm.name || `报文 ${idx + 1}`,
+      fields: mapRemoteFields(rm.fields, sample.length, parsed.messages!.length > 1),
+    }));
     protos = [
       {
         ...BINARY_PROTOCOL,
         id: `draft-${now}`,
         name: parsed.name || "AI 草稿协议（远程）",
         version: "v1",
+        framing: inferFramingFromFields(msgs[0]?.fields ?? [], opts?.defaultHeader),
         checksum: { algorithm: alg, from: 0, to: "len-1", endian: "little" },
-        messages: parsed.messages.map((rm, idx) => ({
-          id: `m${idx}`,
-          name: rm.name || `报文 ${idx + 1}`,
-          fields: mapRemoteFields(rm.fields, sample.length, parsed.messages!.length > 1),
-        })),
+        messages: msgs,
         sampleFrame: sample.length ? toHex(sample) : "",
         updatedAt: "刚刚",
       },
     ];
   } else {
     const flds = mapRemoteFields(parsed.fields, sample.length);
-    const alg = (parsed.checksum?.algorithm || "CRC16/MODBUS") as ChecksumAlgorithm;
+    const alg = (parsed.checksum?.algorithm || opts?.defaultChecksum || "CRC16/MODBUS") as ChecksumAlgorithm;
     protos = [
       {
         ...BINARY_PROTOCOL,
         id: `draft-${now}`,
         name: parsed.name || "AI 草稿协议（远程）",
         version: "v1",
+        framing: inferFramingFromFields(flds, opts?.defaultHeader),
         checksum: { algorithm: alg, from: 0, to: "len-2", endian: "little" },
         messages: [{ id: "status", name: "状态上报", fields: flds }],
         sampleFrame: sample.length ? toHex(sample) : "",

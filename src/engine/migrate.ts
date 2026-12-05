@@ -226,6 +226,8 @@ export function migrate(d: Database): void {
       d.run(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
     }
   };
+  addCol("product", "default_header", "TEXT");
+  addCol("product", "default_checksum", "TEXT");
   addCol("protocol", "subproduct_id");
   addCol("case_item", "subproduct_id");
   addCol("case_item", "role_id");
@@ -242,7 +244,7 @@ export function migrate(d: Database): void {
 
   // 老表如果有「新代码不填的 NOT NULL 列」，写入会失败 → 重建表
   const mustHave: Record<string, string[]> = {
-    product: ["id", "tenant_id", "name", "description", "created_at", "updated_at", "rev", "deleted_at"],
+    product: ["id", "tenant_id", "name", "description", "default_header", "default_checksum", "created_at", "updated_at", "rev", "deleted_at"],
     subproduct: ["id", "product_id", "tenant_id", "name", "protocol_id", "note", "created_at", "updated_at", "rev", "deleted_at"],
     role: ["id", "subproduct_id", "tenant_id", "name", "address", "note", "created_at", "updated_at", "rev", "deleted_at"],
     protocol: ["id", "product_id", "subproduct_id", "tenant_id", "name", "version", "pdl_json", "source_doc", "created_at", "updated_at", "rev", "deleted_at"],

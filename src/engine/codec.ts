@@ -1,4 +1,4 @@
-import { applyOrder, bigEndianBytes, bitsOf, readBigEndian, toHex, undoOrder, type ByteOrder } from "./bytes";
+import { applyOrder, bigEndianBytes, bitsOf, parseHex, readBigEndian, toHex, undoOrder, type ByteOrder } from "./bytes";
 import { CHECKSUM_ALGORITHMS, computeChecksum, checksumSize as checksumSizeOf, type ChecksumAlgorithm } from "./crc";
 import { evalExpr } from "./expr";
 import { messageLength, type PdlField, type PdlMessage, type PdlProtocol } from "./pdl";
@@ -718,13 +718,135 @@ export interface AutoSplitResult {
   prefix?: string;
 }
 
+/** 从字段表自动推导准确的流式分帧配置（帧头前缀 + 相对长度字段偏移） */
+export function inferFramingFromFields(fields: PdlField[], fallbackHeaderHex?: string): PdlProtocol["framing"] {
+  const sorted = fields.filter((f) => f.offset >= 0).slice().sort((a, b) => a.offset - b.offset);
+  const hdrBytes: number[] = [];
+  let cursor = 0;
+  for (const f of sorted) {
+    if (f.offset !== cursor) break;
+    if (f.hex && !isCmdField(f)) {
+      const b = hexToBytes(f.hex);
+      hdrBytes.push(...b);
+      cursor += f.size;
+    } else if (/^(head|header)$/i.test(f.name) && typeof f.expect === "number" && f.size > 0 && f.size <= 4) {
+      hdrBytes.push(...bigEndianBytes(f.expect, f.size));
+      cursor += f.size;
+    } else {
+      break;
+    }
+  }
+  const fallbackBytes = parseHex(fallbackHeaderHex ?? "");
+  const prefixBytes = hdrBytes.length ? hdrBytes : fallbackBytes;
+  const prefix = prefixBytes.length ? toHex(prefixBytes) : undefined;
+
+  const hasVarExpr = sorted.some((f) => Boolean(f.sizeExpr));
+  const lenField = sorted.find(
+    (f) =>
+      f.type !== "crc" &&
+      (f.auto === "frameLength" || (/^(len|length|数据长度|长度|帧长度)$/i.test(f.name) && !hasVarExpr)),
+  );
+  if (lenField) {
+    return {
+      mode: "length-field",
+      gapMs: 20,
+      prefix,
+      lengthField: {
+        offset: Math.max(0, lenField.offset - prefixBytes.length),
+        size: Math.max(1, lenField.size),
+        includesHeader: true,
+      },
+    };
+  }
+  if (sorted.length > 0 && !hasVarExpr) {
+    return { mode: "fixed", gapMs: 20, prefix };
+  }
+  return { mode: "silence-gap", gapMs: 20, prefix };
+}
+
+/** 按产品自定义默认帧头 / 校验算法改写协议模板 */
+export function applyProductDefaultsToProtocol(
+  proto: PdlProtocol,
+  defaultHeader?: string,
+  defaultChecksum?: ChecksumAlgorithm,
+  templateId?: string,
+): PdlProtocol {
+  const hdrBytes = parseHex(defaultHeader ?? "");
+  const hdrHex = hdrBytes.length ? toHex(hdrBytes) : "";
+  const isModbus = templateId === "modbus";
+
+  let changed = false;
+  let nextAlgorithm = proto.checksum.algorithm;
+  if (defaultChecksum && !isModbus && templateId !== "blank") {
+    nextAlgorithm = defaultChecksum;
+    changed = true;
+  } else if (defaultChecksum && templateId === "blank") {
+    nextAlgorithm = defaultChecksum;
+  }
+
+  const nextMessages = proto.messages.map((m) => {
+    let off = 0;
+    const fields = m.fields.map((raw, idx) => {
+      let f = { ...raw };
+      if (hdrHex && !isModbus && idx === 0 && (f.hex !== undefined || /^(header|head)$/i.test(f.name))) {
+        f = {
+          ...f,
+          type: "bytes",
+          hex: hdrHex,
+          size: hdrBytes.length,
+          value: 0,
+          expect: undefined,
+          desc: "帧头（产品默认）",
+        };
+        changed = true;
+      }
+      if (defaultChecksum && !isModbus && f.type === "crc") {
+        const cSize = checksumSizeOf(defaultChecksum);
+        f = {
+          ...f,
+          size: cSize,
+          byteOrder: cSize > 1 ? "BADC" : "ABCD",
+          name: cSize === 2 ? "crc16" : "sum",
+          desc: `${defaultChecksum}（产品默认）`,
+        };
+      }
+      if (f.offset >= 0 && !f.offsetExpr) {
+        f.offset = off;
+        off += Math.max(0, f.size);
+      }
+      return f;
+    });
+    return { ...m, fields };
+  });
+
+  const nextFraming: PdlProtocol["framing"] = hdrHex && !isModbus
+    ? { ...proto.framing, prefix: hdrHex }
+    : { ...proto.framing };
+
+  const out: PdlProtocol = {
+    ...proto,
+    framing: nextFraming,
+    checksum: { ...proto.checksum, algorithm: nextAlgorithm },
+    messages: nextMessages,
+  };
+
+  if (changed && out.sampleFrame && out.messages[0]?.fields.length) {
+    try {
+      out.sampleFrame = toHex(encodeMessage(out, out.messages[0], {}));
+    } catch {
+      out.sampleFrame = "";
+    }
+  }
+  return out;
+}
+
 /**
  * 智能自动拆字段：根据抓到的真实 HEX 报文自动识别：
  * 1) 帧尾校验（CRC16/MODBUS、ADD8、XOR8 等 22 种算法及起始偏移）
- * 2) 帧头（1~2B 固定 bytes）、整帧长度(len)、长度反码(0xFF-len)
+ * 2) 帧头（优先匹配产品默认帧头，否则自动识别 1~2B）、整帧长度(len)、长度反码(0xFF-len)
  * 3) 命令字(cmd) 与 1B/2B 数据字段（绝不粗暴塞成一个整帧）
  */
-export function autoSplitHexFields(bytes: number[]): AutoSplitResult {
+export function autoSplitHexFields(bytes: number[], preferredHeaderHex?: string): AutoSplitResult {
   if (!bytes.length) return { fields: [], framingMode: "fixed" };
   const stamp = Date.now();
   const makeId = (idx: number) => `f${stamp}_${idx}`;
@@ -836,9 +958,28 @@ export function autoSplitHexFields(bytes: number[]): AutoSplitResult {
 
   let cursor = 0;
   let hasCmd = false;
+  const preferredHdr = parseHex(preferredHeaderHex ?? "");
+  const matchesPreferredHdr =
+    preferredHdr.length > 0 &&
+    payloadEnd > preferredHdr.length &&
+    preferredHdr.every((b, i) => bytes[i] === b);
 
-  // 2. 识别典型协议头（Modbus / 帧头+长度(+反码) / 通用帧头）
-  if (crcMatch?.alg === "CRC16/MODBUS" && payloadEnd >= 4 && crcMatch.from === 0) {
+  // 2. 识别典型协议头（产品自定义帧头优先 / Modbus / 帧头+长度(+反码) / 通用帧头）
+  if (matchesPreferredHdr) {
+    pushHeader(0, preferredHdr.length);
+    cursor = preferredHdr.length;
+    if (cursor < payloadEnd && bytes[cursor] === bytes.length) {
+      pushNum("len", cursor, 1, "整帧长度", { auto: "frameLength" });
+      cursor++;
+      if (cursor < payloadEnd && bytes[cursor] === ((0xff - bytes.length) & 0xff)) {
+        pushNum("lenInv", cursor, 1, "长度反码", { valueExpr: "0xFF - len" });
+        cursor++;
+      } else if (cursor < payloadEnd && bytes[cursor] === ((0x100 - bytes.length) & 0xff)) {
+        pushNum("lenComp", cursor, 1, "长度补码", { valueExpr: "0x100 - len" });
+        cursor++;
+      }
+    }
+  } else if (crcMatch?.alg === "CRC16/MODBUS" && payloadEnd >= 4 && crcMatch.from === 0) {
     pushNum("addr", 0, 1, "从站地址");
     pushNum("func", 1, 1, "功能码");
     cursor = 2;

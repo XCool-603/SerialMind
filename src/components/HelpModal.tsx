@@ -160,7 +160,8 @@ export function HelpModal({ onClose }: { onClose: () => void }) {
             <div style={CARD_STYLE}>
               <div style={TITLE_STYLE}>日常调试顺手技巧（SSCom 增强）</div>
               <div style={TEXT_STYLE}>
-                • <b>全链路按 CMD 筛选与识别</b>：终端工具栏新增 <code style={CODE_STYLE}>按 CMD 筛选</code> 栏，侧栏与快捷发送抽屉也支持按 <code style={CODE_STYLE}>0xCMD</code> 筛选；底层拆包与多协议匹配会优先比对 <code style={CODE_STYLE}>cmd / func / opcode</code> 命令字（再匹配帧头、长度、校验与收/发方向），同帧头、同长度的不同命令帧也能 100% 精确分流；点击日志行里的 <code style={CODE_STYLE}>0xCMD</code> 徽标即可一键过滤该命令。
+                • <b>每产品自定义默认帧头</b>：点顶部工作区下拉菜单 <code style={CODE_STYLE}>设置默认帧头 / 校验</code>（或在协议页点 <code style={CODE_STYLE}>设为产品默认</code>），可为不同产品分别固定默认帧头（如 <code style={CODE_STYLE}>CA 35</code>、<code style={CODE_STYLE}>DE 21</code>），新建协议、自动拆字段与 AI 抽取都会自动沿用。
+                <br />• <b>全链路按 CMD 筛选与识别</b>：终端工具栏新增 <code style={CODE_STYLE}>按 CMD 筛选</code> 栏，侧栏与快捷发送抽屉也支持按 <code style={CODE_STYLE}>0xCMD</code> 筛选；底层拆包与多协议匹配会优先比对 <code style={CODE_STYLE}>cmd / func / opcode</code> 命令字（再匹配帧头、长度、校验与收/发方向），同帧头、同长度的不同命令帧也能 100% 精确分流；点击日志行里的 <code style={CODE_STYLE}>0xCMD</code> 徽标即可一键过滤该命令。
                 <br />• <b>收 / 发两大分类</b>：协议可标记为 <code style={CODE_STYLE}>发 · 主动下发</code>（侧栏筛选 + 快捷下发列表优先展示）或 <code style={CODE_STYLE}>收 · 接收解析</code>（终端收包自动优先匹配解释含义）；AI 导入多协议说明书时也会按流向自动分类。
                 <br />• <b>终端先看用途，点开看详情</b>：终端行默认只展示 <code style={CODE_STYLE}>[协议·报文名] 核心字段=值</code> 的一句话语义摘要，快速掌握「这一帧是干嘛的」；点击任意一帧即可原地展开完整 HEX、ASCII 与全部字段逐项明细。
                 <br />• <b>发送历史回溯</b>：在底部发送框按键盘 <code style={CODE_STYLE}>↑ / ↓</code> 可切换最近发送过的 20 条指令/报文，也可点 <code style={CODE_STYLE}>历史 ▾</code> 鼠标选取。

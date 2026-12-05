@@ -8,8 +8,9 @@
  *
  * 运行： npx tsx scripts/test-cmd-filter.ts
  */
-import { type PdlProtocol } from "../src/engine/pdl";
-import { decodeFrame, detectMessage, encodeMessage, extractMessageCmdMeta, matchBestProtocol } from "../src/engine/codec";
+import { PLC_PROTOCOL, type PdlProtocol } from "../src/engine/pdl";
+import { applyProductDefaultsToProtocol, autoSplitHexFields, decodeFrame, detectMessage, encodeMessage, extractMessageCmdMeta, inferFramingFromFields, matchBestProtocol } from "../src/engine/codec";
+import { parseHex, toHex } from "../src/engine/bytes";
 import { localDraft } from "../src/engine/ai";
 
 let pass = 0;
@@ -123,6 +124,25 @@ CSVS ->操作控制板 车厢请求 0xCA 0x35 n 255-n 0xB3 车辆编号 车厢�
   const metas = proto.messages.map((m) => extractMessageCmdMeta(m));
   check("CMD 元数据依次为 B0 / B2 / B3", metas.map((m) => m?.hex).join("/") === "B0/B2/B3", metas.map((m) => m?.hex).join("/"));
   check("每个 CMD 都带有 exact expect", proto.messages.every((m) => typeof extractMessageCmdMeta(m)?.field.expect === "number"));
+  check("AI 协议自动把 framing.prefix 设为 CA 35 而非硬编码 AA 55", proto.framing.prefix === "CA 35", proto.framing.prefix);
+  check("AI 协议长度偏移相对帧头后为 0", proto.framing.lengthField?.offset === 0, String(proto.framing.lengthField?.offset));
+}
+
+console.log("\n[6] 每个产品自定义默认帧头 / 校验 → 模板改写 + 智能拆分");
+{
+  const customized = applyProductDefaultsToProtocol(PLC_PROTOCOL, "CA 35", "ADD8", "plc");
+  check("定制后 framing.prefix 为 CA 35", customized.framing.prefix === "CA 35", customized.framing.prefix);
+  check("首字段 hex 替换为 CA 35", customized.messages[0].fields[0].hex === "CA 35", customized.messages[0].fields[0].hex);
+
+  // 3 字节自定义帧头：FE EF 01 | cmd=B0 | val=12 34 | sum
+  const body3 = parseHex("FE EF 01 B0 12 34");
+  const sum3 = body3.reduce((a, b) => (a + b) & 0xff, 0);
+  const split3 = autoSplitHexFields([...body3, sum3], "FE EF 01");
+  check("3字节产品默认帧头精准切出 3B header", split3.fields[0].name === "header" && split3.fields[0].hex === "FE EF 01" && split3.fields[0].size === 3, `${split3.fields[0].hex} (${split3.fields[0].size}B)`);
+  check("紧接着正确拆出 cmd=B0", split3.fields[1].name === "cmd" && split3.fields[1].value === 0xb0);
+
+  const inferred = inferFramingFromFields(customized.messages[0].fields, "CA 35");
+  check("inferFramingFromFields 识别 length-field + CA 35", inferred.mode === "length-field" && inferred.prefix === "CA 35");
 }
 
 console.log(`\n${"=".repeat(52)}`);

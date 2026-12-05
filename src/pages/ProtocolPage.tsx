@@ -226,14 +226,18 @@ function FieldValueInput({
 export function ProtocolPage() {
   const {
     protocols,
+    products,
+    activeProductId,
     activeProtocolId,
     updateProtocol,
+    updateProduct,
     duplicateProtocol,
     openDialog,
     setView,
     setShowRoundTripModal,
   } = useStore();
 
+  const activeProduct = products.find((p) => p.id === activeProductId) ?? products[0];
   const active = protocols.find((p) => p.id === activeProtocolId);
 
   const [messages, setMessages] = useState<PdlMessage[]>(() => (active ? cloneMessages(active.messages) : []));
@@ -1247,7 +1251,7 @@ export function ProtocolPage() {
               <span className="input-box">
                 <BlurInput
                   value={prefix}
-                  placeholder="AA 55（可留空，移出后生效）"
+                  placeholder={activeProduct?.defaultHeader || "AA 55（可留空，移出后生效）"}
                   onCommit={(val) => {
                     setPrefix(val);
                     syncToStore(messages, framing, gapMs, val);
@@ -1255,6 +1259,34 @@ export function ProtocolPage() {
                 />
               </span>
             </div>
+            {activeProduct && (
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 10, color: "var(--t3)", paddingLeft: 2 }}>
+                <span>产品默认帧头：{activeProduct.defaultHeader || "未设"}</span>
+                {parseHex(prefix).length > 0 && toHex(parseHex(prefix)) !== activeProduct.defaultHeader && (
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => updateProduct(activeProduct.id, { defaultHeader: toHex(parseHex(prefix)) })}
+                    title="保存当前帧头为该产品的默认帧头，后续新建协议和 AI 抽取会自动沿用"
+                  >
+                    设为产品默认
+                  </button>
+                )}
+                {activeProduct.defaultHeader && toHex(parseHex(prefix)) !== activeProduct.defaultHeader && (
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => {
+                      const hdr = activeProduct.defaultHeader!;
+                      setPrefix(hdr);
+                      syncToStore(messages, framing, gapMs, hdr);
+                    }}
+                  >
+                    用默认({activeProduct.defaultHeader})
+                  </button>
+                )}
+              </div>
+            )}
             <div className="field-line">
               <span className="k">静默间隔</span>
               <span className="input-box">

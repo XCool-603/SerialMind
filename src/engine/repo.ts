@@ -6,6 +6,7 @@
  */
 import { flush, query, run, tableCount, tx, uuid, utcNow, exec } from "./db";
 import type { CaseItem, CaseStep, ProductItem, RoleItem, RuleItem, RunResult, SubProductItem, SuiteItem } from "./types";
+import type { ChecksumAlgorithm } from "./crc";
 
 const TENANT = "local";
 
@@ -39,6 +40,8 @@ export function loadWorkspace(): Workspace {
     id: String(r.id),
     name: String(r.name ?? ""),
     description: r.description ? String(r.description) : undefined,
+    defaultHeader: r.default_header ? String(r.default_header) : undefined,
+    defaultChecksum: r.default_checksum ? (String(r.default_checksum) as ChecksumAlgorithm) : undefined,
   }));
 
   const subProducts = rows<Record<string, unknown>>(`SELECT * FROM subproduct WHERE deleted_at IS NULL ORDER BY COALESCE(sort_order, 0), created_at`).map((r) => ({
@@ -142,11 +145,13 @@ export function saveWorkspace(w: Workspace): void {
     );
 
     for (const p of w.products) {
-      run(`INSERT INTO product (id, tenant_id, name, description, created_at, updated_at, rev, sort_order) VALUES (?,?,?,?,?,?,1,?)`, [
+      run(`INSERT INTO product (id, tenant_id, name, description, default_header, default_checksum, created_at, updated_at, rev, sort_order) VALUES (?,?,?,?,?,?,?,?,1,?)`, [
         p.id,
         TENANT,
         p.name,
         p.description ?? null,
+        p.defaultHeader ?? null,
+        p.defaultChecksum ?? null,
         now,
         now,
         w.products.indexOf(p),

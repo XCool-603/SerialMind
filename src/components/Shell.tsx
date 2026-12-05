@@ -46,16 +46,24 @@ export function TopBar() {
 
       {/* 工作区切换 */}
       <div style={{ position: "relative" }}>
-        <button className="product-switch" onClick={() => setProductMenu((v) => !v)} title="切换或管理工作区">
+        <button className="product-switch" onClick={() => setProductMenu((v) => !v)} title="切换产品工作区 / 设置默认帧头">
           <Icon cp={IC.product} size={15} color="var(--accent)" />
           <span className="product-name">{active?.name ?? "默认工作区"}</span>
+          {active?.defaultHeader && (
+            <span
+              className="tag-mini"
+              style={{ fontSize: 9, fontFamily: "var(--font-mono, monospace)", color: "var(--accent)", background: "var(--bg-blue)", borderColor: "#bfdbfe", padding: "0 5px", height: 16 }}
+            >
+              {active.defaultHeader}
+            </span>
+          )}
           <Icon cp={IC.chevronDown} size={15} color="var(--t2)" />
         </button>
         {productMenu && (
           <>
             <div className="menu-mask" onClick={() => setProductMenu(false)} />
             <div className="menu">
-              <div className="menu-title">工作区（{products.length}）</div>
+              <div className="menu-title">工作区 / 产品（{products.length}）</div>
               {products.map((p) => (
                 <button
                   key={p.id}
@@ -67,6 +75,11 @@ export function TopBar() {
                 >
                   <Icon cp={IC.product} size={11} color={p.id === activeProductId ? "var(--accent)" : "var(--t4)"} />
                   <span>{p.name}</span>
+                  {p.defaultHeader && (
+                    <span className="tag-mini" style={{ fontSize: 9, fontFamily: "var(--font-mono, monospace)", marginLeft: 4 }}>
+                      {p.defaultHeader}
+                    </span>
+                  )}
                   {p.id === activeProductId && <Icon cp={IC.check} size={11} color="var(--accent)" style={{ marginLeft: "auto" }} />}
                 </button>
               ))}
@@ -75,11 +88,21 @@ export function TopBar() {
                 className="menu-item"
                 onClick={() => {
                   setProductMenu(false);
+                  if (active) void import("../lib/actions").then((m) => m.editProductDefaults(active));
+                }}
+              >
+                <Icon cp={IC.settings} size={11} color="var(--accent)" />
+                <span>设置默认帧头 / 校验</span>
+              </button>
+              <button
+                className="menu-item"
+                onClick={() => {
+                  setProductMenu(false);
                   void import("../lib/actions").then((m) => m.newProduct());
                 }}
               >
                 <Icon cp={IC.plus} size={11} color="var(--t2)" />
-                <span>新建工作区</span>
+                <span>新建工作区 / 产品</span>
               </button>
               <button
                 className="menu-item"
