@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useStore } from "../engine/store";
 import { Icon, IC } from "../components/Icon";
 import { EmptyState } from "../components/Empty";
+import { MatchRuleEditor } from "../components/MatchRuleEditor";
 import { ProtocolDebug } from "./ProtocolDebug";
 import { parseHex, toHex, type ByteOrder } from "../engine/bytes";
 import { messageLength, type PdlField, type PdlMessage, type PdlProtocol } from "../engine/pdl";
@@ -1435,6 +1436,24 @@ export function ProtocolPage() {
               ) : (
                 <span style={{ color: "var(--t4)" }}>无法解析这一帧（检查字段长度）</span>
               )}
+            </div>
+          </div>
+          <div className="pdl-card">
+            <div className="pdl-card-head">
+              <Icon cp={IC.settings} size={11} color={active.matchRule?.enabled ? "var(--accent)" : "var(--t3)"} />
+              <span className="pdl-card-title">终端匹配规则</span>
+              <span className="spacer" />
+              <span className={active.matchRule?.enabled ? "pill" : "tag-mini"} style={{ height: 16, fontSize: 9 }}>
+                {active.matchRule?.enabled ? `已启用 · 优先级 ${active.matchRule.priority ?? 10}` : "默认自动"}
+              </span>
+            </div>
+            <div style={{ padding: "8px 10px" }}>
+              <MatchRuleEditor
+                proto={active}
+                sampleBytes={sample.length ? sample : (rt?.rebuilt ?? [])}
+                compact
+                onChange={(nextRule) => updateProtocol(active.id, { matchRule: nextRule })}
+              />
             </div>
           </div>
         </div>

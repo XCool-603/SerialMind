@@ -9,7 +9,7 @@
  * 运行： npx tsx scripts/test-cmd-filter.ts
  */
 import { PLC_PROTOCOL, type PdlProtocol } from "../src/engine/pdl";
-import { applyProductDefaultsToProtocol, autoSplitHexFields, decodeFrame, detectMessage, encodeMessage, extractMessageCmdMeta, inferFramingFromFields, matchBestProtocol } from "../src/engine/codec";
+import { applyProductDefaultsToProtocol, autoSplitHexFields, decodeFrame, detectMessage, encodeMessage, evaluateTerminalMatchRule, extractMessageCmdMeta, inferFramingFromFields, matchBestProtocol, resolveFrameDecode } from "../src/engine/codec";
 import { parseHex, toHex } from "../src/engine/bytes";
 import { localDraft } from "../src/engine/ai";
 
@@ -143,6 +143,57 @@ console.log("\n[6] 每个产品自定义默认帧头 / 校验 → 模板改写 +
 
   const inferred = inferFramingFromFields(customized.messages[0].fields, "CA 35");
   check("inferFramingFromFields 识别 length-field + CA 35", inferred.mode === "length-field" && inferred.prefix === "CA 35");
+}
+
+console.log("\n[7] 自定义终端匹配规则 → 偏移/掩码/通配符/优先级/锁定/透传");
+{
+  const pRuleHigh: PdlProtocol = {
+    ...PLC_PROTOCOL,
+    id: "custom-high",
+    name: "高优自定义协议",
+    matchRule: {
+      enabled: true,
+      logic: "all",
+      priority: 20,
+      onlyDir: "rx",
+      conditions: [
+        { id: "c1", offset: 0, hex: "AA 55" },
+        { id: "c2", offset: 4, mask: "0F", hex: "05, 06" },
+      ],
+      pattern: "AA 55 ?? ?? ??",
+      requireChecksum: false,
+      requireLength: false,
+    },
+  };
+  const pRuleLow: PdlProtocol = {
+    ...PLC_PROTOCOL,
+    id: "custom-low",
+    name: "低优通用协议",
+    matchRule: {
+      enabled: true,
+      logic: "all",
+      priority: 5,
+      conditions: [{ id: "c3", offset: 0, hex: "AA" }],
+    },
+  };
+  const customBytes = parseHex("AA 55 09 F6 A5 01 02 03 99");
+  const evalHighRx = evaluateTerminalMatchRule(pRuleHigh, customBytes, "rx");
+  const evalHighTx = evaluateTerminalMatchRule(pRuleHigh, customBytes, "tx");
+  check("掩码(0F)+通配模式命中 rx 方向", evalHighRx.ok === true, evalHighRx.reason ?? "");
+  check("限 rx 的规则不命中 tx 方向", evalHighTx.ok === false, evalHighTx.reason ?? "");
+
+  const rAuto = resolveFrameDecode([pRuleLow, pRuleHigh], customBytes, "rx", pRuleLow.id, "auto");
+  check("auto 模式按优先级选中 高优自定义协议", rAuto.matched && rAuto.proto?.id === "custom-high", rAuto.proto?.name);
+
+  const nonMatching = parseHex("11 22 33 44");
+  const rReject = resolveFrameDecode([pRuleLow, pRuleHigh], nonMatching, "rx", pRuleLow.id, "auto");
+  check("启用自定义规则但均不满足时，不强行兜底命中", rReject.matched === false);
+
+  const rRaw = resolveFrameDecode([pRuleLow, pRuleHigh], customBytes, "rx", pRuleHigh.id, "raw");
+  check("raw 模式纯原始透传不解析", rRaw.matched === false && rRaw.proto === undefined);
+
+  const rLocked = resolveFrameDecode([pRuleLow, pRuleHigh], customBytes, "rx", pRuleLow.id, "locked");
+  check("locked 模式严格锁定只用选中协议", rLocked.matched && rLocked.proto?.id === "custom-low", rLocked.proto?.id);
 }
 
 console.log(`\n${"=".repeat(52)}`);

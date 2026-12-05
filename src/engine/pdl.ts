@@ -61,12 +61,45 @@ export interface PdlMessage {
 export type FramingMode = "silence-gap" | "fixed" | "delimiter" | "length-field" | "script";
 export type ProtocolDirection = "tx" | "rx" | "both";
 
+export interface ByteMatchCondition {
+  id: string;
+  /** 字节偏移（0 起始，支持负数如 -1 表示倒数第 1 字节） */
+  offset: number;
+  /** 可选十六进制掩码（如 "FF" / "0F"），留空表示按全字节匹配 */
+  mask?: string;
+  /** 期望 HEX（如 "B0" / "CA 35"，支持逗号分隔多个备选值如 "B0, B2"） */
+  hex: string;
+  /** 备注 */
+  note?: string;
+}
+
+export interface TerminalMatchRule {
+  /** 启用自定义终端匹配规则（开启后严格按此规则判断是否命中该协议） */
+  enabled: boolean;
+  /** 多条字节条件关系：all=全部满足(AND) | any=任一满足(OR) */
+  logic?: "all" | "any";
+  /** 按字节偏移/掩码/HEX 匹配条件 */
+  conditions: ByteMatchCondition[];
+  /** 可选通配符前缀/帧模式（如 "CA 35 ?? ?? B0"） */
+  pattern?: string;
+  /** 是否要求帧长精确匹配才允许命中 */
+  requireLength?: boolean;
+  /** 是否要求校验和通过才允许命中 */
+  requireChecksum?: boolean;
+  /** 仅匹配收/发方向 */
+  onlyDir?: "all" | "rx" | "tx";
+  /** 优先级（数字越大越先命中，默认 10） */
+  priority?: number;
+}
+
 export interface PdlProtocol {
   id: string;
   name: string;
   version: string;
   /** 收发分类：发(下发控制) / 收(终端接收解析) / 收发通用 */
   direction?: ProtocolDirection;
+  /** 自定义终端匹配规则（可选） */
+  matchRule?: TerminalMatchRule;
   /** 所属产品（持久化用，可为空） */
   productId?: string;
   /** 所属子产品（一个子产品可以有多个协议） */

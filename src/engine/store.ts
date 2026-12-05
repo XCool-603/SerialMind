@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { appendChecksum, applyProductDefaultsToProtocol, decodeFrame, encodeMessage, matchBestProtocol } from "./codec";
+import { appendChecksum, applyProductDefaultsToProtocol, decodeFrame, encodeMessage, resolveFrameDecode, type TerminalMatchMode } from "./codec";
 import { BINARY_PROTOCOL, CRANE_PROTOCOL, RAW_PROTOCOL, templateById, type PdlProtocol } from "./pdl";
 import { parseHex, stringToBytes, toHex } from "./bytes";
 import { initDb } from "./db";
@@ -253,6 +253,9 @@ interface State {
   clearFrames: () => void;
   setActiveRole: (id: string) => void;
   setActiveProtocol: (id: string) => void;
+  matchMode: TerminalMatchMode;
+  setMatchMode: (m: TerminalMatchMode) => void;
+  redecodeFrames: () => void;
   setActiveCase: (id: string) => void;
   setActiveSuite: (id: string) => void;
   toggleRule: (id: string) => void;
@@ -430,6 +433,14 @@ export const useStore = create<State>((set, get) => {
 
     selectedFrameId: null,
     filter: "all",
+    matchMode: (() => {
+      try {
+        const v = localStorage.getItem("serialmind.matchMode");
+        return v === "locked" || v === "raw" ? v : "auto";
+      } catch {
+        return "auto";
+      }
+    })(),
     viewMode: "hex",
     activeView: initialView(),
     sidebarOpen: true,
@@ -631,46 +642,32 @@ export const useStore = create<State>((set, get) => {
         const proto = host.getProtocol();
         splitter = new FrameSplitter(() => host.getProtocol());
         const emit = (frame: number[], warn?: string) => {
-          const allProtocols = get().protocols;
-          const activeId = get().activeProtocolId;
-          const activeRaw = activeId === "";
-          const best = allProtocols.length > 0 ? matchBestProtocol(allProtocols, frame, "rx", activeId) : null;
-          const activeProto = best?.proto ?? (!activeRaw ? allProtocols.find((p) => p.id === activeId) : undefined) ?? host.getProtocol();
-          const d = best?.decode ?? decodeFrame(activeProto, frame);
-          const multiProtoCmdFail = Boolean(best?.cmdMismatch && allProtocols.length > 1);
-          const isMatched = (activeRaw && (!d.matched || best?.cmdMismatch)) || multiProtoCmdFail ? false : d.matched;
-          const cmdHex = best?.cmdHex;
-          const cmdLabel = isMatched ? best?.cmdLabel : cmdHex ? `未匹配 CMD 0x${cmdHex}` : undefined;
+          const st = get();
+          const res = resolveFrameDecode(st.protocols, frame, "rx", st.activeProtocolId, st.matchMode);
+          const d = res.decode;
+          const isRaw = st.matchMode === "raw";
 
           get().pushFrame({
             dir: "rx",
             source: "device",
             bytes: frame,
-            crcOk: d.crcOk,
-            matched: isMatched,
-            fields: isMatched ? d.fields : [],
-            crcExpected: d.crcExpected,
-            crcActual: d.crcActual,
-            banner:
-              warn ??
-              (multiProtoCmdFail && cmdHex
-                ? `未匹配到 CMD 0x${cmdHex} 对应的协议`
-                : isMatched
-                  ? !d.lengthOk
-                    ? `长度不符：${d.lengthError}`
-                    : undefined
-                  : d.matchError),
-            protocolName: isMatched ? activeProto?.name : activeRaw ? undefined : activeProto?.name,
-            protocolId: isMatched ? activeProto?.id : activeRaw ? "raw" : activeProto?.id,
-            messageName: isMatched ? d.msg?.name : undefined,
-            cmdHex,
-            cmdLabel,
+            crcOk: d ? d.crcOk : true,
+            matched: isRaw ? false : res.matched,
+            fields: res.matched && d ? d.fields : [],
+            crcExpected: d?.crcExpected,
+            crcActual: d?.crcActual,
+            banner: warn ?? (isRaw ? undefined : res.banner),
+            protocolName: res.matched ? res.proto?.name : isRaw ? undefined : res.proto?.name,
+            protocolId: res.matched ? res.proto?.id : isRaw ? "raw" : res.proto?.id ?? "raw",
+            messageName: res.matched ? d?.msg?.name : undefined,
+            cmdHex: res.cmdHex,
+            cmdLabel: res.cmdLabel,
           });
         };
         const onBytes = (bytes: number[]) => {
           if (!splitter) return;
-          // 原始透传（未选协议）时字节直出，不卡 250ms 缓冲
-          if (host.getProtocol().id === "raw") {
+          // 原始透传时字节直出，不卡 250ms 缓冲
+          if (get().matchMode === "raw" || (get().matchMode === "locked" && host.getProtocol().id === "raw")) {
             emit(bytes);
             return;
           }
@@ -768,34 +765,25 @@ export const useStore = create<State>((set, get) => {
     },
 
     sendBytes: async (bytes, source = "manual") => {
-      const allProtocols = get().protocols;
-      const activeId = get().activeProtocolId;
-      const activeRaw = activeId === "";
-      const best = allProtocols.length > 0 ? matchBestProtocol(allProtocols, bytes, "tx", activeId) : null;
-      const proto = best?.proto ?? (!activeRaw ? allProtocols.find((p) => p.id === activeId) : undefined) ?? host.getProtocol();
-      const d = best?.decode ?? decodeFrame(proto, bytes);
-      const multiProtoCmdFail = Boolean(best?.cmdMismatch && allProtocols.length > 1);
-      const isMatched = (activeRaw && (!d.matched || best?.cmdMismatch)) || multiProtoCmdFail ? false : d.matched;
-      const cmdHex = best?.cmdHex;
-      const cmdLabel = isMatched ? best?.cmdLabel : cmdHex ? `未匹配 CMD 0x${cmdHex}` : undefined;
+      const st = get();
+      const res = resolveFrameDecode(st.protocols, bytes, "tx", st.activeProtocolId, st.matchMode);
+      const d = res.decode;
+      const isRaw = st.matchMode === "raw";
       get().pushFrame({
         dir: "tx",
         source,
         bytes,
-        crcOk: d.crcOk,
-        matched: isMatched,
-        fields: isMatched ? d.fields : [],
-        crcExpected: d.crcExpected,
-        crcActual: d.crcActual,
-        banner:
-          multiProtoCmdFail && cmdHex
-            ? `未匹配到 CMD 0x${cmdHex} 对应的协议`
-            : d.matchError ?? (!d.lengthOk ? `长度不符：${d.lengthError}` : undefined),
-        protocolName: isMatched ? proto?.name : activeRaw ? undefined : proto?.name,
-        protocolId: isMatched ? proto?.id : activeRaw ? "raw" : proto?.id,
-        messageName: isMatched ? d.msg?.name : undefined,
-        cmdHex,
-        cmdLabel,
+        crcOk: d ? d.crcOk : true,
+        matched: isRaw ? false : res.matched,
+        fields: res.matched && d ? d.fields : [],
+        crcExpected: d?.crcExpected,
+        crcActual: d?.crcActual,
+        banner: isRaw ? undefined : res.banner,
+        protocolName: res.matched ? res.proto?.name : isRaw ? undefined : res.proto?.name,
+        protocolId: res.matched ? res.proto?.id : isRaw ? "raw" : res.proto?.id ?? "raw",
+        messageName: res.matched ? d?.msg?.name : undefined,
+        cmdHex: res.cmdHex,
+        cmdLabel: res.cmdLabel,
       });
       const m = await import("./serial");
       if (!m.isOpen()) return;
@@ -1401,6 +1389,45 @@ export const useStore = create<State>((set, get) => {
     clearFrames: () => set({ frames: [], selectedFrameId: null }),
     setActiveRole: (id) => set({ activeRoleId: id }),
     setActiveProtocol: (id) => set({ activeProtocolId: id }),
+    setMatchMode: (m) => {
+      try {
+        localStorage.setItem("serialmind.matchMode", m);
+      } catch {
+        /* noop */
+      }
+      set({
+        matchMode: m,
+        serialMsg:
+          m === "raw"
+            ? "终端解析已切换为：原始透传（不解析）"
+            : m === "locked"
+              ? "终端解析已锁定：仅用当前选中协议"
+              : "终端解析已切换为：自动按自定义规则与 CMD 匹配",
+      });
+    },
+    redecodeFrames: () =>
+      set((st) => {
+        const isRaw = st.matchMode === "raw";
+        const frames = st.frames.map((f) => {
+          const res = resolveFrameDecode(st.protocols, f.bytes, f.dir, st.activeProtocolId, st.matchMode);
+          const d = res.decode;
+          return {
+            ...f,
+            crcOk: d ? d.crcOk : true,
+            matched: isRaw ? false : res.matched,
+            fields: res.matched && d ? d.fields : [],
+            crcExpected: d?.crcExpected,
+            crcActual: d?.crcActual,
+            banner: isRaw ? undefined : res.banner,
+            protocolName: res.matched ? res.proto?.name : isRaw ? undefined : res.proto?.name,
+            protocolId: res.matched ? res.proto?.id : isRaw ? "raw" : res.proto?.id ?? "raw",
+            messageName: res.matched ? d?.msg?.name : undefined,
+            cmdHex: res.cmdHex,
+            cmdLabel: res.cmdLabel,
+          };
+        });
+        return { frames, serialMsg: `已按当前匹配规则重新解析 ${frames.length} 条报文` };
+      }),
     setActiveCase: (id) => set({ activeCaseId: id }),
     setActiveSuite: (id) => set({ activeSuiteId: id }),
     toggleRule: (id) => {

@@ -437,8 +437,217 @@ export interface ProtocolMatchResult {
   score: number;
   cmdMatched: boolean;
   cmdMismatch: boolean;
+  customMatched?: boolean;
+  customReason?: string;
   cmdHex?: string;
   cmdLabel?: string;
+}
+
+export type TerminalMatchMode = "auto" | "locked" | "raw";
+
+function matchPatternTokens(pattern: string, bytes: number[]): { ok: boolean; reason?: string } {
+  const tokens = pattern.trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return { ok: true };
+  if (bytes.length < tokens.length) {
+    return { ok: false, reason: `帧长 ${bytes.length}B 短于通配模式 ${tokens.length}B` };
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const tk = tokens[i].toUpperCase();
+    if (tk === "??" || tk === "*" || tk === "?") continue;
+    const expected = parseInt(tk, 16);
+    if (!Number.isFinite(expected)) {
+      return { ok: false, reason: `通配模式第 ${i + 1} 项 "${tokens[i]}" 不是合法十六进制` };
+    }
+    if ((bytes[i] & 0xff) !== (expected & 0xff)) {
+      const actualHex = (bytes[i] & 0xff).toString(16).toUpperCase().padStart(2, "0");
+      return { ok: false, reason: `通配模式偏移 ${i} 期望 ${tk}，实际 ${actualHex}` };
+    }
+  }
+  return { ok: true };
+}
+
+/** 根据协议里自定义的 TerminalMatchRule 判断该帧是否命中 */
+export function evaluateTerminalMatchRule(
+  proto: PdlProtocol,
+  bytes: number[],
+  dir: "rx" | "tx",
+): { ok: boolean; reason?: string; decode: DecodeResult } {
+  const rule = proto.matchRule;
+  const decode = decodeFrame(proto, bytes);
+  if (!rule?.enabled) return { ok: false, reason: "未启用自定义规则", decode };
+
+  if (rule.onlyDir && rule.onlyDir !== "all" && rule.onlyDir !== dir) {
+    return { ok: false, reason: `方向不符（规则仅匹配${rule.onlyDir === "rx" ? "收 RX" : "发 TX"}）`, decode };
+  }
+
+  if (rule.pattern?.trim()) {
+    const patRes = matchPatternTokens(rule.pattern, bytes);
+    if (!patRes.ok) return { ok: false, reason: patRes.reason, decode };
+  }
+
+  const activeConds = (rule.conditions ?? []).filter((c) => c.hex.trim().length > 0);
+  if (activeConds.length > 0) {
+    const logic = rule.logic ?? "all";
+    const condResults = activeConds.map((cond) => {
+      const start = cond.offset < 0 ? bytes.length + cond.offset : cond.offset;
+      const maskBytes = cond.mask?.trim() ? parseHex(cond.mask) : [];
+      const alts = cond.hex
+        .split(/[,，/|]+/)
+        .map((s) => parseHex(s))
+        .filter((arr) => arr.length > 0);
+      if (!alts.length) return { ok: false, msg: `偏移 ${cond.offset} 期望值无效` };
+      const hitAlt = alts.some((alt) => {
+        if (start < 0 || start + alt.length > bytes.length) return false;
+        return alt.every((eb, j) => {
+          const m = maskBytes.length ? maskBytes[j % maskBytes.length] & 0xff : 0xff;
+          return (bytes[start + j] & m) === (eb & m);
+        });
+      });
+      if (hitAlt) return { ok: true, msg: "" };
+      const actualSlice = start >= 0 && start < bytes.length ? toHex(bytes.slice(start, start + alts[0].length)) : "越界";
+      return { ok: false, msg: `偏移 ${cond.offset} 期望 ${cond.hex}，实际 ${actualSlice}` };
+    });
+
+    const passed = logic === "any" ? condResults.some((r) => r.ok) : condResults.every((r) => r.ok);
+    if (!passed) {
+      const firstFail = condResults.find((r) => !r.ok);
+      return { ok: false, reason: firstFail?.msg || "字节条件未满足", decode };
+    }
+  }
+
+  if (rule.requireLength) {
+    const expectedLen = messageLength(decode.msg);
+    if (!decode.lengthOk || (expectedLen > 0 && bytes.length !== expectedLen)) {
+      return {
+        ok: false,
+        reason: expectedLen > 0 ? `长度不符（期望 ${expectedLen}B，实际 ${bytes.length}B）` : decode.lengthError || "长度字段不自洽",
+        decode,
+      };
+    }
+  }
+
+  if (rule.requireChecksum && !decode.crcOk) {
+    return { ok: false, reason: `校验未通过（期望 ${decode.crcExpected || "—"}，实际 ${decode.crcActual || "—"}）`, decode };
+  }
+
+  return { ok: true, decode };
+}
+
+/**
+ * 统一的终端帧协议解析入口：
+ * - matchMode = "raw": 纯原始透传，不套任何协议
+ * - matchMode = "locked": 严格只用 activeProtocolId 指定的那一条协议（若有自定义规则同步校验）
+ * - matchMode = "auto": 优先按已启用「自定义规则」的协议（按 priority 高→低）匹配；未命中再走 CMD 优先打分
+ */
+export function resolveFrameDecode(
+  protocols: PdlProtocol[],
+  bytes: number[],
+  dir: "rx" | "tx",
+  activeProtocolId?: string,
+  matchMode: TerminalMatchMode = "auto",
+): {
+  matched: boolean;
+  proto?: PdlProtocol;
+  decode?: DecodeResult;
+  cmdHex?: string;
+  cmdLabel?: string;
+  banner?: string;
+} {
+  if (matchMode === "raw" || !protocols.length) {
+    return { matched: false };
+  }
+
+  const extractCmd = (msg: PdlMessage) => {
+    const meta = extractMessageCmdMeta(msg);
+    const actual = meta ? readActualCmd(msg, bytes) : null;
+    if (!meta || !actual) return { cmdHex: undefined, cmdLabel: undefined };
+    const enumLbl = meta.field.enumMap?.[actual.value];
+    return {
+      cmdHex: actual.hex,
+      cmdLabel: enumLbl || (meta.allowed.includes(actual.value) ? msg.name : `CMD 0x${actual.hex}`),
+    };
+  };
+
+  if (matchMode === "locked") {
+    const target = protocols.find((p) => p.id === activeProtocolId);
+    if (!target) return { matched: false };
+    if (target.matchRule?.enabled) {
+      const ev = evaluateTerminalMatchRule(target, bytes, dir);
+      const { cmdHex, cmdLabel } = extractCmd(ev.decode.msg);
+      return {
+        matched: ev.ok,
+        proto: target,
+        decode: ev.decode,
+        cmdHex,
+        cmdLabel: ev.ok ? cmdLabel || ev.decode.msg.name : undefined,
+        banner: ev.ok ? (!ev.decode.lengthOk ? `长度不符：${ev.decode.lengthError}` : undefined) : ev.reason,
+      };
+    }
+    const d = decodeFrame(target, bytes);
+    const { cmdHex, cmdLabel } = extractCmd(d.msg);
+    return {
+      matched: d.matched,
+      proto: target,
+      decode: d,
+      cmdHex,
+      cmdLabel: d.matched ? cmdLabel : undefined,
+      banner: d.matched ? (!d.lengthOk ? `长度不符：${d.lengthError}` : undefined) : d.matchError,
+    };
+  }
+
+  // auto 模式：1) 先跑所有开启了自定义规则的协议（优先级高到低）
+  const customProtos = protocols
+    .filter((p) => p.matchRule?.enabled)
+    .slice()
+    .sort((a, b) => {
+      const pa = a.matchRule?.priority ?? 10;
+      const pb = b.matchRule?.priority ?? 10;
+      if (pb !== pa) return pb - pa;
+      if (a.id === activeProtocolId) return -1;
+      if (b.id === activeProtocolId) return 1;
+      return 0;
+    });
+
+  for (const cp of customProtos) {
+    const ev = evaluateTerminalMatchRule(cp, bytes, dir);
+    if (ev.ok) {
+      const { cmdHex, cmdLabel } = extractCmd(ev.decode.msg);
+      return {
+        matched: true,
+        proto: cp,
+        decode: ev.decode,
+        cmdHex,
+        cmdLabel: cmdLabel || ev.decode.msg.name,
+        banner: !ev.decode.lengthOk ? `长度不符：${ev.decode.lengthError}` : undefined,
+      };
+    }
+  }
+
+  // 2) 未启用自定义规则的协议走 CMD 优先综合打分
+  const fallbackPool = protocols.filter((p) => !p.matchRule?.enabled);
+  const best = matchBestProtocol(fallbackPool, bytes, dir, activeProtocolId);
+  if (!best) {
+    // 全部协议都启用了自定义规则且均未命中
+    return { matched: false, banner: "未命中任何自定义匹配规则" };
+  }
+
+  const multiProtoCmdFail = Boolean(best.cmdMismatch && fallbackPool.length > 1);
+  const isMatched = multiProtoCmdFail ? false : best.decode.matched;
+  return {
+    matched: isMatched,
+    proto: best.proto,
+    decode: best.decode,
+    cmdHex: best.cmdHex,
+    cmdLabel: isMatched ? best.cmdLabel : best.cmdHex ? `未匹配 CMD 0x${best.cmdHex}` : undefined,
+    banner:
+      multiProtoCmdFail && best.cmdHex
+        ? `未匹配到 CMD 0x${best.cmdHex} 对应的协议`
+        : isMatched
+          ? !best.decode.lengthOk
+            ? `长度不符：${best.decode.lengthError}`
+            : undefined
+          : best.decode.matchError,
+  };
 }
 
 /**

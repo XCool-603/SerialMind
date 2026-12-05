@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore, type Frame, type Source } from "../engine/store";
 import { toHex, asciiView, bytesToString, parseHex, stringToBytes } from "../engine/bytes";
 import { Icon, IC } from "../components/Icon";
+import { MatchRuleEditor } from "../components/MatchRuleEditor";
 import { PROTOCOL_TEMPLATES, type PdlField, type PdlMessage, type PdlProtocol, type ProtocolDirection } from "../engine/pdl";
 import { autoSplitHexFields, detectChecksum, encodeMessage, extractMessageCmdMeta, isCmdField } from "../engine/codec";
 import { download, stampName } from "../lib/download";
@@ -295,10 +296,15 @@ export function TerminalPage() {
     activeProductId,
     activeProtocolId,
     setActiveProtocol,
+    matchMode,
+    setMatchMode,
+    redecodeFrames,
     createProtocol,
     updateProtocol,
   } = useStore();
   const activeProduct = products.find((p) => p.id === activeProductId) ?? products[0];
+  const [matchModalOpen, setMatchModalOpen] = useState(false);
+  const [ruleProtoId, setRuleProtoId] = useState("");
 
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const [frameQuery, setFrameQuery] = useState("");
@@ -674,26 +680,64 @@ export function TerminalPage() {
           );
         })}
 
-        {/* 解析协议选择：支持切回「原始透传」 + 直接添加协议 */}
+        {/* 解析策略选择：自动按规则匹配 / 原始透传 / 锁定单协议 + 自定义匹配规则入口 */}
         <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 8px", background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", borderRadius: 6 }}>
-          <Icon cp={IC.protocol} size={12} color={proto ? "var(--accent)" : "var(--t4)"} />
+          <Icon cp={IC.protocol} size={12} color={matchMode === "raw" ? "var(--t4)" : "var(--accent)"} />
           <span style={{ fontSize: 11, color: "var(--t2)", fontWeight: 500 }}>解析:</span>
           <select
             className="cell-select"
             style={{ height: 22, fontSize: 11, background: "transparent", border: "none", color: "var(--t1)", fontWeight: 600, outline: "none", cursor: "pointer" }}
-            value={proto ? activeProtocolId : ""}
-            onChange={(e) => setActiveProtocol(e.target.value)}
-            title="选择用于自动拆帧和解析的协议，或选「原始透传」直接收发"
+            value={matchMode === "raw" ? "__raw__" : matchMode === "auto" ? "__auto__" : activeProtocolId || "__auto__"}
+            onChange={(e) => {
+              const val = e.target.value;
+              if (val === "__raw__") {
+                setMatchMode("raw");
+              } else if (val === "__auto__") {
+                setMatchMode("auto");
+              } else {
+                setActiveProtocol(val);
+                setMatchMode("locked");
+              }
+            }}
+            title="切换终端解析模式：自动按自定义规则与 CMD 匹配 / 仅用所选单协议 / 原始透传"
           >
-            <option value="" style={{ background: "var(--bg-panel)", color: "var(--t1)" }}>
+            <option value="__auto__" style={{ background: "var(--bg-panel)", color: "var(--t1)" }}>
+              自动按规则匹配
+            </option>
+            <option value="__raw__" style={{ background: "var(--bg-panel)", color: "var(--t1)" }}>
               原始透传（不解析）
             </option>
             {protocols.map((p) => (
               <option key={p.id} value={p.id} style={{ background: "var(--bg-panel)", color: "var(--t1)" }}>
-                {p.name}
+                锁定：{p.name}{p.matchRule?.enabled ? " ★自定义" : ""}
               </option>
             ))}
           </select>
+          <button
+            className="btn sm"
+            style={{
+              height: 20,
+              padding: "0 6px",
+              fontSize: 10,
+              color: protocols.some((p) => p.matchRule?.enabled) ? "#fff" : "var(--t2)",
+              borderColor: protocols.some((p) => p.matchRule?.enabled) ? "var(--accent)" : "var(--line-2)",
+              background: protocols.some((p) => p.matchRule?.enabled) ? "var(--accent)" : "var(--bg-app)",
+            }}
+            onClick={() => {
+              const selFrame = selectedFrameId ? frames.find((f) => f.id === selectedFrameId) : undefined;
+              const targetId =
+                (selFrame?.protocolId && selFrame.protocolId !== "raw" ? selFrame.protocolId : undefined) ||
+                activeProtocolId ||
+                protocols[0]?.id ||
+                "";
+              setRuleProtoId(targetId);
+              setMatchModalOpen(true);
+            }}
+            title="自定义协议匹配终端报文的字节偏移、掩码、通配符、优先级与校验/长度条件"
+          >
+            <Icon cp={IC.settings} size={10} color={protocols.some((p) => p.matchRule?.enabled) ? "#fff" : "var(--t2)"} />
+            <span>匹配规则</span>
+          </button>
           <button
             className="btn sm"
             style={{ height: 20, padding: "0 6px", fontSize: 10, color: "var(--accent)", borderColor: "#bfdbfe", background: "var(--bg-blue)" }}
@@ -1679,6 +1723,90 @@ export function TerminalPage() {
                 <Icon cp={IC.check} size={12} color="#fff" />
                 <span>创建并留在终端解析</span>
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 自定义终端匹配规则弹窗 */}
+      {matchModalOpen && (
+        <div className="modal-mask" onClick={() => setMatchModalOpen(false)}>
+          <div className="modal" style={{ width: 680 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span className="modal-icon" style={{ background: "var(--bg-blue)" }}>
+                <Icon cp={IC.settings} size={12} color="var(--accent)" />
+              </span>
+              <div style={{ flex: 1 }}>
+                <div className="modal-title">自定义终端协议匹配规则</div>
+                <div className="modal-sub">
+                  自定义字节偏移、掩码、通配符与优先级；启用自定义规则的协议将严格按你定义的规则命中终端报文
+                </div>
+              </div>
+              <button className="modal-close" onClick={() => setMatchModalOpen(false)}>
+                <Icon cp={IC.close} size={13} color="var(--t3)" />
+              </button>
+            </div>
+            <div className="modal-body" style={{ gap: 12, maxHeight: "65vh", overflowY: "auto" }}>
+              {protocols.length === 0 ? (
+                <div style={{ padding: "18px 0", textAlign: "center", color: "var(--t3)", fontSize: 12 }}>
+                  当前工作区还没有通信协议，先点「+ 协议」创建一条。
+                </div>
+              ) : (() => {
+                const target = protocols.find((p) => p.id === ruleProtoId) ?? protocols[0];
+                const sampleFrameObj =
+                  (selectedFrameId ? frames.find((f) => f.id === selectedFrameId) : undefined) ??
+                  frames[frames.length - 1];
+                const sampleBytes = sampleFrameObj?.bytes ?? parseHex(target.sampleFrame || "");
+                return (
+                  <>
+                    <div className="field-line">
+                      <span className="k" style={{ width: 72 }}>选择协议</span>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", flex: 1 }}>
+                        {protocols.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            className={p.id === target.id ? "chip active" : "chip"}
+                            style={{ height: 24, fontSize: 11 }}
+                            onClick={() => setRuleProtoId(p.id)}
+                          >
+                            <span>{p.name}</span>
+                            {p.matchRule?.enabled && (
+                              <span style={{ fontSize: 9, color: p.id === target.id ? "var(--accent)" : "var(--green)", fontWeight: 700 }}>
+                                ●自定义
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <MatchRuleEditor
+                      proto={target}
+                      sampleBytes={sampleBytes}
+                      onChange={(nextRule) => updateProtocol(target.id, { matchRule: nextRule })}
+                    />
+                  </>
+                );
+              })()}
+            </div>
+            <div className="modal-foot">
+              <button type="button" className="btn" onClick={() => setMatchModalOpen(false)}>关闭</button>
+              <span className="spacer" />
+              {protocols.length > 0 && (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => {
+                    if (matchMode === "raw") setMatchMode("auto");
+                    redecodeFrames();
+                    setMatchModalOpen(false);
+                  }}
+                >
+                  <Icon cp={IC.check} size={12} color="#fff" />
+                  <span>应用并重解当前日志（{frames.length} 条）</span>
+                </button>
+              )}
             </div>
           </div>
         </div>
