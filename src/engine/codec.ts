@@ -318,9 +318,28 @@ export interface MsgCmdInfo {
 export function isCmdField(f: PdlField): boolean {
   if (f.type === "crc" || f.auto || f.valueExpr) return false;
   const nm = f.name.trim();
-  if (/^(cmd|func|code|opcode|command|msg_?id|命令字?|指令码?|功能码)$/i.test(nm)) return true;
+  if (/^(cmd|func|code|opcode|command|msg_?id|msg_?type|cmd_?id|cmd_?code|frame_?type|命令|命令字?|命令码?|指令|指令码?|功能|功能码|类型码)$/i.test(nm)) return true;
   const ds = (f.desc ?? "").trim();
-  return /^(?:命令字?|指令码?|功能码)\b/i.test(ds) || /[\s(（](?:命令|指令|功能码)/.test(ds);
+  return /^(?:命令|指令|功能|类型码)\b/i.test(ds) || /[\s(（](?:命令|指令|功能码)/.test(ds);
+}
+
+function parseCmdNumeric(val: number | string | undefined, valueFormat?: "dec" | "hex"): number | undefined {
+  if (val === undefined || val === null) return undefined;
+  if (typeof val === "number") return Number.isFinite(val) ? val : undefined;
+  const s = String(val).trim();
+  if (!s) return undefined;
+  if (/^0x[0-9a-f]+$/i.test(s)) {
+    const n = parseInt(s.slice(2), 16);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  if (valueFormat === "hex" || /[a-f]/i.test(s)) {
+    if (/^[0-9a-f]+$/i.test(s)) {
+      const n = parseInt(s, 16);
+      return Number.isFinite(n) ? n : undefined;
+    }
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? n : undefined;
 }
 
 /** 从一条报文定义中提取命令字（CMD）规格 */
@@ -337,27 +356,34 @@ export function extractMessageCmdMeta(msg: PdlMessage): MsgCmdInfo | null {
 
   if (f.hex) {
     const hb = hexToBytes(f.hex);
-    primary = readBigEndian(undoOrder(hb, f.byteOrder ?? "ABCD"), false);
-    allowed = [primary];
-    singleFixed = true;
-  } else if (f.expect !== undefined) {
-    primary = Number(f.expect);
-    allowed = [primary];
-    singleFixed = true;
-  } else {
+    if (hb.length > 0) {
+      primary = readBigEndian(undoOrder(hb, f.byteOrder ?? "ABCD"), false);
+      allowed = [primary];
+      singleFixed = true;
+    }
+  }
+  if (!singleFixed && f.expect !== undefined) {
+    primary = parseCmdNumeric(f.expect, f.valueFormat);
+    if (primary !== undefined) {
+      allowed = [primary];
+      singleFixed = true;
+    }
+  }
+  if (!singleFixed) {
     const enumKeys = f.enumMap
       ? Object.keys(f.enumMap).map(Number).filter((n) => Number.isFinite(n))
       : [];
+    const parsedVal = parseCmdNumeric(f.value, f.valueFormat);
     if (enumKeys.length > 1) {
       allowed = enumKeys;
-      primary = f.value !== undefined ? Number(f.value) : enumKeys[0];
+      primary = parsedVal !== undefined ? parsedVal : enumKeys[0];
       singleFixed = false;
     } else if (enumKeys.length === 1) {
-      primary = f.value !== undefined ? Number(f.value) : enumKeys[0];
+      primary = parsedVal !== undefined ? parsedVal : enumKeys[0];
       allowed = [primary];
       singleFixed = true;
-    } else if (f.value !== undefined) {
-      primary = Number(f.value);
+    } else if (parsedVal !== undefined && parsedVal !== 0) {
+      primary = parsedVal;
       allowed = [primary];
       singleFixed = true;
     }
@@ -371,16 +397,17 @@ export function extractMessageCmdMeta(msg: PdlMessage): MsgCmdInfo | null {
 }
 
 function matchPrefixOk(proto: PdlProtocol, msg: PdlMessage, bytes: number[]): boolean {
+  const headerField = msg.fields.find((f) => f.offset === 0 && f.hex && !isCmdField(f));
+  if (headerField?.hex) {
+    const hb = hexToBytes(headerField.hex);
+    if (hb.length > 0) {
+      return bytes.length < hb.length || hb.every((b, i) => bytes[i] === b);
+    }
+  }
   const prefix = proto.framing.prefix ? proto.framing.prefix.replace(/\s/g, "") : "";
   if (prefix) {
     const pb = hexToBytes(prefix);
     if (bytes.length >= pb.length && !pb.every((b, i) => bytes[i] === b)) return false;
-  }
-  for (const f of msg.fields) {
-    if (f.offset === 0 && f.hex && !isCmdField(f)) {
-      const hb = hexToBytes(f.hex);
-      if (bytes.length >= hb.length && !hb.every((b, i) => bytes[i] === b)) return false;
-    }
   }
   return true;
 }
@@ -706,21 +733,27 @@ export function matchBestProtocol(
 
     const expectedLen = messageLength(msg);
     if (expectedLen > 0) {
-      score += bytes.length === expectedLen && d.lengthOk ? 15 : -25;
+      if (bytes.length === expectedLen && d.lengthOk) {
+        score += 35;
+      } else {
+        score -= 45;
+      }
     } else if (d.lengthOk) {
-      score += 10;
+      score += 18;
     } else {
-      score -= 20;
+      score -= 30;
+    }
+
+    if (d.matched && d.lengthOk) {
+      score += 20;
     }
 
     if (dir === "rx") {
-      if (p.direction === "rx") score += 8;
-      else if (!p.direction || p.direction === "both") score += 4;
-      else score -= 6;
+      if (p.direction === "rx") score += 6;
+      else if (!p.direction || p.direction === "both") score += 3;
     } else {
-      if (p.direction === "tx") score += 8;
-      else if (!p.direction || p.direction === "both") score += 4;
-      else score -= 6;
+      if (p.direction === "tx") score += 6;
+      else if (!p.direction || p.direction === "both") score += 3;
     }
 
     if (activeProtocolId && p.id === activeProtocolId) score += 2;

@@ -121,10 +121,12 @@ function FrameDetailCard({
         </span>
         <span style={{ color: "var(--t3)" }}>{frame.time}</span>
         <span className="tag-mini">来源：{SOURCE_LABEL[frame.source]}</span>
-        <span style={{ color: "var(--accent)", fontWeight: 600 }}>
+        <span style={{ color: frame.matched === false ? "var(--amber)" : "var(--accent)", fontWeight: 600 }}>
           {frame.protocolId === "raw"
             ? "原始透传"
-            : [frame.protocolName || proto?.name, frame.messageName].filter(Boolean).join(" · ") || "—"}
+            : frame.matched === false
+              ? "未匹配协议"
+              : [frame.protocolName || proto?.name, frame.messageName].filter(Boolean).join(" · ") || "—"}
         </span>
         {frame.matched !== false && hasCrc && (
           <span className={frame.crcOk ? "pill green" : "pill red"} style={{ height: 18 }}>

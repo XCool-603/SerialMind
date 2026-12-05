@@ -573,6 +573,7 @@ export function ProtocolPage() {
       const isHeader = i === 0 && off === 0;
       const isLast = i === useParts.length - 1;
       const given = useParts[i].name;
+      const segVal = size <= 4 ? seg.reduce((acc, b) => (acc << 8) | b, 0) : 0;
       out.push({
         id: `f${Date.now()}_${i}`,
         name: given || (isHeader ? "header" : isLast && size <= 2 ? "value" : `field${i + 1}`),
@@ -580,7 +581,7 @@ export function ProtocolPage() {
         size,
         offset: 0,
         byteOrder: size > 1 ? "ABCD" : undefined,
-        value: 0,
+        value: isHeader ? 0 : segVal,
         valueFormat: "hex",
         hex: isHeader ? seg.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join(" ") : undefined,
         desc: whole ? "整帧（固定报文）" : isHeader ? "帧头（固定）" : isLast && size <= 2 ? "数值（2 字节）" : `字段 ${i + 1}`,

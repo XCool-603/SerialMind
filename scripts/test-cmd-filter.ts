@@ -196,6 +196,54 @@ console.log("\n[7] 自定义终端匹配规则 → 偏移/掩码/通配符/优�
   check("locked 模式严格锁定只用选中协议", rLocked.matched && rLocked.proto?.id === "custom-low", rLocked.proto?.id);
 }
 
+console.log("\n[8] 实机 DB 24 10B 心跳 (0xA1) vs 11B 车信息 (0xA2) → 不得误套 11B 车信息");
+{
+  const pHeartbeat = makeSimpleCmdProto("hb", "心跳", 0xa1, "both");
+  pHeartbeat.framing = { mode: "fixed", gapMs: 20, prefix: "DB 24" };
+  pHeartbeat.checksum = { algorithm: "ADD8", from: 0, to: "len-1", endian: "big" };
+  pHeartbeat.messages[0].fields = [
+    { id: "h", name: "header", type: "bytes", size: 2, offset: 0, value: 0, hex: "DB 24", valueFormat: "hex" },
+    { id: "l", name: "len", type: "uint", size: 1, offset: 2, value: 10, auto: "frameLength", valueFormat: "hex" },
+    { id: "li", name: "lenInv", type: "uint", size: 1, offset: 3, value: 0xf5, valueExpr: "0xFF - len", valueFormat: "hex" },
+    { id: "c", name: "cmd", type: "uint", size: 1, offset: 4, value: "A1" as unknown as number, valueFormat: "hex" },
+    { id: "d1", name: "flag", type: "uint", size: 1, offset: 5, value: 1 },
+    { id: "d2", name: "res", type: "bytes", size: 3, offset: 6, value: 0, hex: "" },
+    { id: "sum", name: "sum", type: "crc", size: 1, offset: 9, byteOrder: "ABCD", value: 0 },
+  ];
+
+  const pCarInfo = makeSimpleCmdProto("car", "车信息", 0xa2, "both");
+  pCarInfo.framing = { mode: "fixed", gapMs: 20, prefix: "DB 24" };
+  pCarInfo.checksum = { algorithm: "ADD8", from: 0, to: "len-1", endian: "big" };
+  pCarInfo.messages[0].fields = [
+    { id: "h", name: "header", type: "bytes", size: 2, offset: 0, value: 0, hex: "DB 24", valueFormat: "hex" },
+    { id: "l", name: "len", type: "uint", size: 1, offset: 2, value: 11, auto: "frameLength", valueFormat: "hex" },
+    { id: "li", name: "lenInv", type: "uint", size: 1, offset: 3, value: 0xf4, valueExpr: "0xFF - len", valueFormat: "hex" },
+    { id: "c", name: "cmd", type: "uint", size: 1, offset: 4, value: 0xa2, expect: 0xa2, valueFormat: "hex" },
+    { id: "d", name: "payload", type: "bytes", size: 5, offset: 5, value: 0 },
+    { id: "sum", name: "sum", type: "crc", size: 1, offset: 10, byteOrder: "ABCD", value: 0 },
+  ];
+
+  const hbFrame = parseHex("DB 24 0A F5 A1 01 00 00 00 A0");
+  // Even with activeProtocolId = 车信息 (11B) and string HEX "A1" in 心跳, auto picks 心跳!
+  const resAuto = resolveFrameDecode([pCarInfo, pHeartbeat], hbFrame, "tx", pCarInfo.id, "auto");
+  check("active=车信息(11B)时，发送 DB 24 0A F5 A1... 自动命中 10B 心跳", resAuto.matched && resAuto.proto?.id === "hb", resAuto.proto?.name);
+  check("校验通过且识别 CMD=A1", resAuto.decode?.crcOk === true && resAuto.cmdHex === "A1");
+
+  // Even when Heartbeat is incomplete (cmd.value=0 placeholder), length-matched 心跳 beats wrong-length 车信息
+  const pHbZero = makeSimpleCmdProto("hb0", "心跳(占位)", 0, "rx");
+  pHbZero.framing = pHeartbeat.framing;
+  pHbZero.checksum = pHeartbeat.checksum;
+  pHbZero.messages[0].fields = pHeartbeat.messages[0].fields.map((f) =>
+    f.id === "c" ? { ...f, value: 0, expect: undefined } : f,
+  );
+  const resZero = resolveFrameDecode([pCarInfo, pHbZero], hbFrame, "tx", pCarInfo.id, "auto");
+  check("心跳 cmd 为默认占位 0 且标记为 rx 时，仍命中 10B 心跳而非 11B 车信息", resZero.matched && resZero.proto?.id === "hb0", resZero.proto?.name);
+
+  // When ONLY 车信息(11B) exists, matched MUST be false (length mismatch)
+  const resOnlyCar = resolveFrameDecode([pCarInfo], hbFrame, "tx", pCarInfo.id, "auto");
+  check("仅存在 11B 车信息时，10B 帧判定 matched=false", resOnlyCar.matched === false && Boolean(resOnlyCar.banner?.includes("11")));
+}
+
 console.log(`\n${"=".repeat(52)}`);
 console.log(`结果：${pass} 通过 / ${fail} 失败`);
 if (fail) process.exit(1);
