@@ -120,7 +120,7 @@ export function ImportExportModal() {
           </button>
         </div>
 
-        <div style={{ display: "flex", gap: 6, padding: "8px 16px", borderBottom: "1px solid var(--line-3)" }}>
+        <div style={{ display: "flex", gap: 8, padding: "8px 20px 10px", borderBottom: "1px solid var(--line-3)" }}>
           <button
             className={tab === "export" ? "chip active" : "chip"}
             onClick={() => {
@@ -142,7 +142,7 @@ export function ImportExportModal() {
         </div>
 
         {tab === "export" ? (
-          <div className="modal-body" style={{ padding: "12px 16px", gap: 10 }}>
+          <div className="modal-body" style={{ padding: "14px 20px 20px", gap: 10 }}>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
               <span style={{ fontSize: 11, color: "var(--t2)", fontWeight: 600 }}>导出范围：</span>
               {(

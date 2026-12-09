@@ -498,3 +498,20 @@
   background: var(--bg-amber);
   color: var(--amber);
 }
+.modal .chip {
+  border: 1px solid var(--line-2);
+  background: var(--bg-panel-2);
+  color: var(--t2);
+  height: 26px;
+  padding: 0 10px;
+}
+.modal .chip:hover {
+  background: var(--bg-panel-3);
+  color: var(--t1);
+}
+.modal .chip.active {
+  background: var(--bg-blue);
+  border-color: #93c5fd;
+  color: var(--accent);
+  font-weight: 600;
+}

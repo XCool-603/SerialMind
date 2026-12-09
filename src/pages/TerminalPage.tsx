@@ -683,9 +683,9 @@ export function TerminalPage() {
         })}
 
         {/* 解析策略选择：自动按规则匹配 / 原始透传 / 锁定单协议 + 自定义匹配规则入口 */}
-        <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 8px", background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", borderRadius: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 8px", background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", borderRadius: 6, whiteSpace: "nowrap", flexShrink: 0 }}>
           <Icon cp={IC.protocol} size={12} color={matchMode === "raw" ? "var(--t4)" : "var(--accent)"} />
-          <span style={{ fontSize: 11, color: "var(--t2)", fontWeight: 500 }}>解析:</span>
+          <span style={{ fontSize: 11, color: "var(--t2)", fontWeight: 500, whiteSpace: "nowrap", flexShrink: 0 }}>解析:</span>
           <select
             className="cell-select"
             style={{ height: 22, fontSize: 11, background: "transparent", border: "none", color: "var(--t1)", fontWeight: 600, outline: "none", cursor: "pointer" }}

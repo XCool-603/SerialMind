@@ -4,6 +4,7 @@ import { BINARY_PROTOCOL, CRANE_PROTOCOL, RAW_PROTOCOL, templateById, type PdlPr
 import { parseHex, stringToBytes, toHex } from "./bytes";
 import { initDb, flush, flushSyncFallback } from "./db";
 import { appendRun, clearRunsTable, isEmpty, loadRuns, loadWorkspace, saveWorkspace, uuid } from "./repo";
+import * as serialApi from "./serial";
 import { loadHealth, saveHealth, loadHistory, pushHistory, clearHistory, type HealthRecord } from "./health";
 import { stepsToYaml } from "./yaml";
 import { runCase, runSuite, type RunnerHost } from "./runner";
@@ -445,9 +446,8 @@ export const useStore = create<State>((set, get) => {
     getFrames: () => get().frames,
     pushFrame: (f) => get().pushFrame(f),
     write: async (bytes) => {
-      const m = await import("./serial");
-      if (!m.isOpen()) throw new Error("串口未连接");
-      await m.writeSerial(bytes);
+      if (!serialApi.isOpen()) throw new Error("串口未连接");
+      await serialApi.writeSerial(bytes);
     },
     isLinkOpen: () => get().connection.connected,
     autoChecksum: () => get().autoChecksum,
@@ -707,8 +707,7 @@ export const useStore = create<State>((set, get) => {
 
         // 局域网初始化联动：桌面端推送快照 + 监听更新；浏览器客户端若本地无数据则自动拉取主机工作区
         void (async () => {
-          const { isTauri, probeLanServer } = await import("./serial");
-          if (isTauri()) {
+          if (serialApi.isTauri()) {
             await get().syncWorkspaceToLan();
             const { listen } = await import("@tauri-apps/api/event");
             await listen<string>("lan://workspace-updated", (e) => {
@@ -720,7 +719,7 @@ export const useStore = create<State>((set, get) => {
                 set({ serialMsg: `局域网同步：${res.message}` });
               }
             });
-          } else if (await probeLanServer("")) {
+          } else if (await serialApi.probeLanServer("")) {
             const s = get();
             if (s.protocols.length === 0 && s.cases.length === 0) {
               await get().pullWorkspaceFromLan("", "replace");
@@ -734,14 +733,13 @@ export const useStore = create<State>((set, get) => {
 
     refreshPorts: async () => {
       try {
-        const m = await import("./serial");
-        const ports = await m.listPorts();
-        const realCount = ports.filter((p) => p.name !== m.WEB_SERIAL_PORT).length;
+        const ports = await serialApi.listPorts();
+        const realCount = ports.filter((p) => p.name !== serialApi.WEB_SERIAL_PORT).length;
         set({
           availablePorts: ports,
-          serialMsg: m.isTauri()
+          serialMsg: serialApi.isTauri()
             ? (realCount ? `发现 ${realCount} 个串口：${ports.map((p) => p.name).join(" / ")}` : "未发现可用串口")
-            : m.hasWebSerial()
+            : serialApi.hasWebSerial()
               ? (realCount ? `本机已授权 ${realCount} 个串口，点「打开串口」选择本机 COM 口` : "点「打开串口」从浏览器选择本机 COM 口")
               : "当前为非 HTTPS 局域网网页，点「局域网」或切换 https:// 地址以启用本机串口",
         });

@@ -142,10 +142,10 @@ export function TopBar() {
       </div>
 
       {/* 串口直接控制栏（SSCom 直观体验：端口 + 波特率 + 一键开关 + 参数） */}
-      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+      <div className="topbar-serial">
         <select
           className="cell-select"
-          style={{ height: 26, fontSize: 11, background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 4, padding: "0 6px", fontWeight: 600, maxWidth: 165 }}
+          style={{ height: 28, fontSize: 11, background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 6, padding: "0 6px", fontWeight: 600, width: 146, flexShrink: 0 }}
           value={connection.port}
           onFocus={() => void refreshPorts()}
           onChange={(e) => {
@@ -178,7 +178,7 @@ export function TopBar() {
 
         <button
           className="icon-btn"
-          style={{ width: 26, height: 26, border: "1px solid var(--line-2)", background: "var(--bg-panel-2)", borderRadius: 4 }}
+          style={{ width: 28, height: 28, border: "1px solid var(--line-2)", background: "var(--bg-panel-2)", borderRadius: 6 }}
           onClick={() => void refreshPorts()}
           disabled={connection.connected}
           title={connection.connected ? "断开串口后可刷新端口列表" : "刷新可用串口列表 (插拔 USB 转串口后点此)"}
@@ -188,7 +188,7 @@ export function TopBar() {
 
         <select
           className="cell-select"
-          style={{ height: 26, fontSize: 11, background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 4, padding: "0 6px", width: 82 }}
+          style={{ height: 28, fontSize: 11, background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 6, padding: "0 6px", width: 76, flexShrink: 0 }}
           value={connection.baud}
           onChange={(e) => setSerialParam({ baud: Number(e.target.value) })}
           disabled={connection.connected}
@@ -202,7 +202,7 @@ export function TopBar() {
         {connection.connected ? (
           <button
             className="btn"
-            style={{ height: 26, padding: "0 12px", fontSize: 11, background: "var(--red)", borderColor: "var(--red)", color: "#fff", fontWeight: 600, display: "flex", alignItems: "center", gap: 5 }}
+            style={{ height: 28, padding: "0 11px", fontSize: 11, background: "var(--red)", borderColor: "var(--red)", color: "#fff", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 5, whiteSpace: "nowrap", flexShrink: 0 }}
             onClick={() => void disconnectPort()}
             title="点击关闭当前串口"
           >
@@ -212,7 +212,7 @@ export function TopBar() {
         ) : (
           <button
             className="btn-primary"
-            style={{ height: 26, padding: "0 12px", fontSize: 11, background: "var(--green)", borderColor: "var(--green)", color: "#fff", fontWeight: 600, display: "flex", alignItems: "center", gap: 5 }}
+            style={{ height: 28, padding: "0 11px", fontSize: 11, background: "var(--green)", borderColor: "var(--green)", color: "#fff", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 5, whiteSpace: "nowrap", flexShrink: 0 }}
             onClick={() => void connectPort(connection.port || availablePorts[0]?.name || "__mock__", connection.baud)}
             title="点击打开选中的串口"
           >
@@ -221,10 +221,10 @@ export function TopBar() {
           </button>
         )}
 
-        <div style={{ position: "relative" }}>
+        <div style={{ position: "relative", flexShrink: 0 }}>
           <button
             className="btn sm"
-            style={{ height: 26, fontSize: 10, padding: "0 6px", color: "var(--t3)" }}
+            style={{ height: 28, fontSize: 10, padding: "0 7px", color: "var(--t3)", whiteSpace: "nowrap" }}
             onClick={() => setPortMenu((v) => !v)}
             title="数据位 / 校验位 / 停止位 / 流控 高级设置"
           >
@@ -339,26 +339,6 @@ export function TopBar() {
 
       <div className="topbar-actions">
         <button
-          className="btn"
-          style={{ height: 26, fontSize: 11 }}
-          onClick={() => useStore.getState().openImportExportModal("product")}
-          title="导入 / 导出工作区与协议 (.json)"
-        >
-          <Icon cp={IC.download} size={12} color="var(--accent)" />
-          <span>导入导出</span>
-        </button>
-
-        <button
-          className="btn"
-          style={{ height: 26, fontSize: 11 }}
-          onClick={() => useStore.getState().setLanModalOpen(true)}
-          title="局域网共享与远程连接 / TCP 串口"
-        >
-          <Icon cp={IC.link} size={12} color="var(--accent)" />
-          <span>局域网</span>
-        </button>
-
-        <button
           className="ai-switch"
           style={{ background: "var(--bg-purple-2)", borderColor: "#d8b4fe" }}
           onClick={() => useStore.getState().toggleAi()}
@@ -416,6 +396,22 @@ export function TabBar() {
         </button>
       ))}
       <div className="tabbar-right">
+        <button
+          className="mini-btn"
+          onClick={() => useStore.getState().openImportExportModal("product")}
+          title="导入 / 导出工作区与协议 (.json)"
+        >
+          <Icon cp={IC.download} size={11} color="var(--accent)" />
+          <span>导入导出</span>
+        </button>
+        <button
+          className="mini-btn"
+          onClick={() => useStore.getState().setLanModalOpen(true)}
+          title="局域网协同与本机串口 / TCP 串口"
+        >
+          <Icon cp={IC.link} size={11} color="var(--accent)" />
+          <span>局域网</span>
+        </button>
         {activeView === "terminal" && (
           <button
             className="mini-btn ghost"

@@ -12,17 +12,20 @@
   height: 54px;
   flex: none;
   background: var(--bg-app);
-  padding: 0 16px;
+  padding: 0 14px;
   display: flex;
   align-items: center;
-  gap: 12px;
-  border-bottom: 1px solid transparent;
+  gap: 10px;
+  border-bottom: 1px solid var(--line-3);
+  overflow: hidden;
 }
 
 .brand {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .brand-logo {
   width: 28px;
@@ -36,36 +39,52 @@
   font-weight: 700;
   color: #fff;
   letter-spacing: 0.2px;
+  flex-shrink: 0;
 }
 .brand-name {
   font-size: 13px;
   font-weight: 600;
   color: var(--t1);
+  white-space: nowrap;
 }
 .topbar-sep {
-  width: 2px;
-  height: 22px;
-  background: var(--line);
+  width: 1px;
+  height: 20px;
+  background: var(--line-2);
+  flex-shrink: 0;
 }
 
 .product-switch {
-  height: 32px;
-  display: flex;
+  height: 30px;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   padding: 0 10px;
   background: var(--bg-panel-2);
   border: 1px solid var(--line-2);
   border-radius: 8px;
   cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .product-switch:hover {
   background: var(--bg-panel-3);
 }
 .product-name {
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--t1);
+  max-width: 124px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.topbar-serial {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .badge-count {
   height: 16px;
@@ -147,14 +166,18 @@
   flex: 1;
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding-left: 8px;
+  justify-content: flex-end;
+  gap: 12px;
+  padding: 0 4px;
   min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
 }
 .counter {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  flex-shrink: 0;
 }
 .counter-label {
   font-size: 12px;
@@ -178,12 +201,32 @@
   font-size: 11px;
   color: var(--t2);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .topbar-actions {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  margin-left: auto;
+}
+@media (max-width: 1360px) {
+  .topbar-mid .counter,
+  .topbar-mid .icon-btn,
+  .topbar-mid .rate {
+    display: none;
+  }
+}
+@media (max-width: 1120px) {
+  .topbar {
+    gap: 8px;
+    padding: 0 12px;
+  }
+  .brand-name {
+    display: none;
+  }
 }
 .auto-send {
   height: 32px;
@@ -229,8 +272,8 @@
   color: var(--t2);
 }
 .ai-switch {
-  height: 32px;
-  display: flex;
+  height: 30px;
+  display: inline-flex;
   align-items: center;
   gap: 6px;
   padding: 0 10px;
@@ -238,13 +281,16 @@
   border: 1px solid #d8b4fe;
   border-radius: 8px;
   cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .ai-switch-label {
   font-size: 12px;
   color: var(--t2);
+  white-space: nowrap;
 }
 .btn-primary {
-  height: 32px;
+  height: 30px;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -254,13 +300,15 @@
   font-size: 12px;
   font-weight: 600;
   color: #fff;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .btn-primary:hover {
   filter: brightness(1.08);
 }
 .icon-btn {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -268,6 +316,7 @@
   border: 1px solid var(--line-2);
   border-radius: 8px;
   cursor: pointer;
+  flex-shrink: 0;
 }
 .icon-btn:hover {
   background: var(--bg-panel-3);

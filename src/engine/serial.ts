@@ -187,27 +187,31 @@ export async function listPorts(): Promise<PortEntry[]> {
   }
 
   // 浏览器 / 局域网网页端：始终以客户端本机串口（Web Serial）为主！
-  const webList: PortEntry[] = [];
+  const webList: PortEntry[] = [
+    {
+      name: WEB_SERIAL_PORT,
+      detail: hasWebSerial()
+        ? "选择本机 COM 口（浏览器 Web Serial）"
+        : "需使用 https:// 打开本页面以选择本机 COM 口",
+    },
+  ];
   if (hasWebSerial()) {
     try {
       const nav = navigator as unknown as { serial: { getPorts: () => Promise<SerialLike[]> } };
-      const ports = await nav.serial.getPorts();
+      const ports = await Promise.race([
+        nav.serial.getPorts(),
+        new Promise<SerialLike[]>((resolve) => setTimeout(() => resolve([]), 400)),
+      ]);
       ports.forEach((p, i) => {
         const info = p.getInfo?.() ?? {};
         const vid = info.usbVendorId?.toString(16).toUpperCase().padStart(4, "0") ?? "----";
         const pid = info.usbProductId?.toString(16).toUpperCase().padStart(4, "0") ?? "----";
-        webList.push({ name: `WebSerial-${i + 1}`, detail: `本机已授权 USB ${vid}:${pid}` });
+        webList.unshift({ name: `WebSerial-${i + 1}`, detail: `本机已授权 USB ${vid}:${pid}` });
       });
     } catch {
       /* noop */
     }
   }
-  webList.push({
-    name: WEB_SERIAL_PORT,
-    detail: hasWebSerial()
-      ? "选择本机 COM 口（浏览器 Web Serial）"
-      : "需使用 https:// 打开本页面以选择本机 COM 口",
-  });
   return [...webList, ...tcpEntries];
 }
 
