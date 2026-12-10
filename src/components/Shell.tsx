@@ -843,10 +843,32 @@ export function Sidebar() {
 /* ================= 状态栏 ================= */
 
 export function StatusBar() {
-  const { connection, dbStatus, dbError, serialMsg, frames, openDialog, resetDatabase } = useStore();
+  const { connection, dbStatus, dbError, saveOk, saveError, serialMsg, frames, openDialog, resetDatabase } = useStore();
   const mode = getStorageMode();
-  const modeLabel = mode === "idb" ? "SQLite 已保存" : mode === "ls" ? "SQLite 已保存（localStorage）" : "SQLite 仅内存";
-  const dbLabel = dbStatus === "ready" ? modeLabel : dbStatus === "error" ? "SQLite 异常" : "SQLite 载入中…";
+  const modeLabel =
+    mode === "file"
+      ? "本地文件已保存"
+      : mode === "idb"
+        ? "SQLite 已保存"
+        : mode === "ls"
+          ? "SQLite 已保存（localStorage）"
+          : "SQLite 仅内存";
+  const dbLabel =
+    dbStatus === "error"
+      ? "SQLite 异常"
+      : dbStatus === "loading"
+        ? "SQLite 载入中…"
+        : !saveOk
+          ? "保存失败"
+          : modeLabel;
+  const dbColor =
+    dbStatus === "error" || !saveOk
+      ? "var(--red)"
+      : dbStatus === "ready"
+        ? mode === "memory"
+          ? "var(--amber)"
+          : "var(--green)"
+        : "var(--t3)";
   return (
     <footer className="statusbar">
       <span className={connection.connected ? "dot on" : "dot off"} />
@@ -866,11 +888,19 @@ export function StatusBar() {
       <span>·</span>
       <span
         style={{
-          color: dbStatus === "error" ? "var(--red)" : dbStatus === "ready" ? "var(--green)" : "var(--t3)",
+          color: dbColor,
           cursor: dbStatus === "error" ? "pointer" : "default",
           textDecoration: dbStatus === "error" ? "underline" : "none",
         }}
-        title={dbStatus === "error" ? `${dbError}\n点击重置本地数据库` : ""}
+        title={
+          dbStatus === "error"
+            ? `${dbError}\n点击重置本地数据库`
+            : !saveOk
+              ? saveError
+              : mode === "memory"
+                ? getStorageError() || "当前仅保存在内存中，刷新/关闭后可能丢失"
+                : ""
+        }
         onClick={() => {
           if (dbStatus !== "error") return;
           openDialog({
@@ -886,7 +916,7 @@ export function StatusBar() {
         {dbLabel}
         {dbStatus === "error" ? "（点击重置）" : ""}
       </span>
-      <span style={{ color: "var(--t4)" }} className="ellipsis">
+      <span style={{ color: !saveOk || serialMsg.startsWith("保存失败") ? "var(--red)" : "var(--t4)" }} className="ellipsis">
         {serialMsg}
       </span>
       <span className="right">

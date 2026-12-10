@@ -15,10 +15,19 @@ const META_TENANT = "local";
 let db: Database | null = null;
 let ready = false;
 
-/** 持久化方式：idb / ls / memory */
-export type StorageMode = "idb" | "ls" | "memory";
+/** 持久化方式：file（桌面端原生文件）/ idb / ls / memory */
+export type StorageMode = "file" | "idb" | "ls" | "memory";
 let storageMode: StorageMode = "memory";
 let storageError = "";
+
+function isTauriEnv(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return await invoke<T>(cmd, args);
+}
 
 export function getStorageMode(): StorageMode {
   return storageMode;
@@ -144,7 +153,7 @@ export async function initDb(): Promise<void> {
     throw new Error(`SQLite 引擎加载失败（wasm）：${(e as Error).message}`);
   }
 
-  // 2) 读旧数据：若上次关闭前存在尚未落盘 IDB 的同步快照，优先恢复它；否则读 IndexedDB，再兜底 localStorage
+  // 2) 读旧数据：桌面端优先读取原生磁盘文件（并兼容从旧版 IDB/localStorage 无缝迁移）
   let saved: Uint8Array | null = null;
   let pendingLs: Uint8Array | null = null;
   try {
@@ -154,29 +163,56 @@ export async function initDb(): Promise<void> {
   } catch {
     /* noop */
   }
-  try {
-    const idbSaved = await idbGet(KEY);
-    storageMode = "idb";
-    saved = pendingLs && pendingLs.length ? pendingLs : idbSaved;
-    if (!saved || !saved.length) {
-      const lsSaved = lsGet();
-      if (lsSaved && lsSaved.length) saved = lsSaved;
+
+  let fileSaved: Uint8Array | null = null;
+  if (isTauriEnv()) {
+    try {
+      const b64 = await tauriInvoke<string | null>("db_load");
+      storageMode = "file";
+      storageError = "";
+      if (b64) fileSaved = b64ToBytes(b64);
+    } catch (e) {
+      storageError = (e as Error)?.message ?? String(e);
     }
-  } catch (e) {
-    storageError = (e as Error).message;
-    saved = pendingLs ?? lsGet();
-    storageMode = saved ? "ls" : "memory";
+  }
+
+  if (pendingLs && pendingLs.length) {
+    saved = pendingLs;
+  } else if (fileSaved && fileSaved.length) {
+    saved = fileSaved;
+  } else {
+    try {
+      const idbSaved = await idbGet(KEY);
+      if (!isTauriEnv() || storageMode !== "file") {
+        storageMode = "idb";
+        storageError = "";
+      }
+      saved = idbSaved;
+      if (!saved || !saved.length) {
+        const lsSaved = lsGet();
+        if (lsSaved && lsSaved.length) saved = lsSaved;
+      }
+    } catch (e) {
+      if (storageMode !== "file") storageError = (e as Error).message;
+      const lsSaved = lsGet();
+      saved = lsSaved;
+      if (storageMode !== "file") storageMode = saved ? "ls" : "memory";
+    }
   }
 
   db = saved && saved.length ? new SQL.Database(saved) : new SQL.Database();
   migrate(db);
   ready = true;
 
-  // 3) 立刻落一次盘（失败不影响使用）
-  await flush();
+  // 3) 立刻落一次盘（初始失败仅记录 storageError，避免阻塞启动查看已有数据）
+  try {
+    await flush();
+  } catch (e) {
+    storageError = (e as Error)?.message ?? String(e);
+  }
 }
 
-/** 同步快照落盘到 localStorage（窗口关闭/刷新前兜底，防止异步 IDB 来不及完成） */
+/** 同步快照落盘到 localStorage（窗口关闭/刷新前兜底，防止异步写入来不及完成） */
 export function flushSyncFallback(): void {
   if (!db) return;
   try {
@@ -191,6 +227,13 @@ export function flushSyncFallback(): void {
 
 /** 清空本地数据库（重来） */
 export async function wipeDb(): Promise<void> {
+  if (isTauriEnv()) {
+    try {
+      await tauriInvoke<void>("db_wipe");
+    } catch {
+      /* noop */
+    }
+  }
   try {
     const idb = await idbOpen();
     await new Promise<void>((resolve, reject) => {
@@ -205,6 +248,7 @@ export async function wipeDb(): Promise<void> {
   resetIdbConn();
   try {
     localStorage.removeItem(LS_KEY);
+    localStorage.removeItem(LS_PENDING_KEY);
   } catch {
     /* noop */
   }
@@ -218,19 +262,49 @@ export function rawDb(): Database {
   return db;
 }
 
-/** 落盘：串行合并刷新到 IndexedDB（并同步刷新 localStorage 兜底）；都失败就留内存（不报错） */
+/** 落盘：串行合并刷新到本地文件 / IndexedDB / localStorage；全部失败则明确抛错，绝不静默丢数据 */
 export async function flush(): Promise<void> {
   if (!db) return;
   dirtyPendingFlush = true;
-  flushChain = flushChain.then(async () => {
-    if (!db || !dirtyPendingFlush) return;
-    dirtyPendingFlush = false;
-    const data = db.export();
-    lsSet(data);
+  const next = flushChain
+    .catch(() => undefined)
+    .then(async () => {
+      if (!db || !dirtyPendingFlush) return;
+      dirtyPendingFlush = false;
+      const data = db.export();
+      const b64 = bytesToB64(data);
+      let lsOk = false;
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(LS_KEY, b64);
+          lsOk = true;
+        }
+      } catch {
+        lsOk = false;
+      }
 
-    if (storageMode === "idb") {
+      if (isTauriEnv()) {
+        try {
+          await tauriInvoke<string>("db_save", { b64 });
+          storageMode = "file";
+          storageError = "";
+          try {
+            localStorage.removeItem(LS_PENDING_KEY);
+          } catch {
+            /* noop */
+          }
+          // 同步预热 IndexedDB（best-effort）
+          void idbSet(KEY, data).catch(() => {});
+          return;
+        } catch (e) {
+          storageError = (e as Error)?.message ?? String(e);
+        }
+      }
+
       try {
         await idbSet(KEY, data);
+        storageMode = "idb";
+        storageError = "";
         try {
           localStorage.removeItem(LS_PENDING_KEY);
         } catch {
@@ -238,16 +312,25 @@ export async function flush(): Promise<void> {
         }
         return;
       } catch (e) {
-        storageError = (e as Error).message;
+        storageError = (e as Error)?.message ?? String(e);
       }
-    }
-    if (lsSet(data)) {
-      storageMode = storageMode === "idb" ? "idb" : "ls";
-      return;
-    }
-    storageMode = "memory";
-  });
-  return flushChain;
+
+      if (lsOk) {
+        storageMode = "ls";
+        try {
+          localStorage.removeItem(LS_PENDING_KEY);
+        } catch {
+          /* noop */
+        }
+        return;
+      }
+
+      storageMode = "memory";
+      dirtyPendingFlush = true;
+      throw new Error(storageError || "本地持久化存储空间不足或不可写");
+    });
+  flushChain = next.catch(() => undefined);
+  return await next;
 }
 
 function sanitizeParams(params: unknown[]): unknown[] {
@@ -287,9 +370,16 @@ export function tableCount(table: string): number {
   return Number(rows[0]?.c ?? 0);
 }
 
+let txDepth = 0;
+
 export function tx(fn: () => void): void {
   const d = rawDb();
+  if (txDepth > 0) {
+    fn();
+    return;
+  }
   d.run("BEGIN");
+  txDepth++;
   try {
     fn();
     d.run("COMMIT");
@@ -300,6 +390,8 @@ export function tx(fn: () => void): void {
       /* noop */
     }
     throw e;
+  } finally {
+    txDepth--;
   }
 }
 

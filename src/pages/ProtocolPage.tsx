@@ -307,6 +307,9 @@ export function ProtocolPage() {
     openDialog,
     setView,
     setShowRoundTripModal,
+    saveOk,
+    saveError,
+    lastSavedAt,
   } = useStore();
 
   const activeProduct = products.find((p) => p.id === activeProductId) ?? products[0];
@@ -320,7 +323,7 @@ export function ProtocolPage() {
   const [algorithm, setAlgorithm] = useState<ChecksumAlgorithm>(active?.checksum.algorithm ?? "ADD8");
   const [checksumFrom, setChecksumFrom] = useState(active?.checksum.from ?? 0);
   const [sampleHex, setSampleHex] = useState(active?.sampleFrame ?? "");
-  const [savedAt, setSavedAt] = useState("");
+  const [editedHere, setEditedHere] = useState(false);
   const [selectedId, setSelectedId] = useState("");
   const [debugOpen, setDebugOpen] = useState(false);
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -352,7 +355,7 @@ export function ProtocolPage() {
     setAlgorithm(active.checksum.algorithm);
     setChecksumFrom(active.checksum.from ?? 0);
     setSampleHex(active.sampleFrame ?? "");
-    setSavedAt("");
+    setEditedHere(false);
     setSelectedId("");
   }, [active?.id]);
 
@@ -415,7 +418,7 @@ export function ProtocolPage() {
       checksum: { ...active.checksum, algorithm: nextAlgo, from: nextFrom },
       sampleFrame: nextSample,
     });
-    setSavedAt(new Date().toLocaleTimeString());
+    setEditedHere(true);
   };
 
   const patchFields = (next: PdlField[]) => {
@@ -737,6 +740,7 @@ export function ProtocolPage() {
         const name = (v.name ?? "").trim() || active.name;
         const version = (v.version ?? "").trim() || active.version;
         updateProtocol(active.id, { name, version, updatedAt: "刚刚" });
+        setEditedHere(true);
       },
     });
   };
@@ -766,7 +770,10 @@ export function ProtocolPage() {
                     type="button"
                     className={curDir === dirKey ? "chip active" : "chip"}
                     style={{ height: 20, fontSize: 10, padding: "0 7px" }}
-                    onClick={() => updateProtocol(active.id, { direction: dirKey })}
+                    onClick={() => {
+                      updateProtocol(active.id, { direction: dirKey });
+                      setEditedHere(true);
+                    }}
                     title={
                       dirKey === "rx"
                         ? "「收」协议专用于在终端自动识别设备上报数据并展示用途"
@@ -790,11 +797,15 @@ export function ProtocolPage() {
                   round-trip 未通过（点此排查）
                 </span>
               ))}
-            {savedAt && (
-              <span className="tag-mini" style={{ color: "var(--green)" }}>
-                已自动保存 {savedAt}
+            {!saveOk ? (
+              <span className="tag-mini" style={{ color: "var(--red)" }} title={saveError}>
+                保存失败：{saveError || "未知错误"}
               </span>
-            )}
+            ) : editedHere && lastSavedAt ? (
+              <span className="tag-mini" style={{ color: "var(--green)" }}>
+                已自动保存 {lastSavedAt}
+              </span>
+            ) : null}
           </div>
           <div className="page-sub">
             {fields.length} 字段 · {frameLen < 0 ? "变长帧" : `${frameLen} 字节`} · {ALGORITHM_META[algorithm]?.label} ·{" "}
@@ -1529,7 +1540,10 @@ export function ProtocolPage() {
                 proto={active}
                 sampleBytes={sample.length ? sample : (rt?.rebuilt ?? [])}
                 compact
-                onChange={(nextRule) => updateProtocol(active.id, { matchRule: nextRule })}
+                onChange={(nextRule) => {
+                  updateProtocol(active.id, { matchRule: nextRule });
+                  setEditedHere(true);
+                }}
               />
             </div>
           </div>

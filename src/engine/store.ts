@@ -119,6 +119,10 @@ interface State {
   dbStatus: DbStatus;
   /** 数据库出错时的原始信息（状态栏可见） */
   dbError: string;
+  /** 最近一次持久化是否成功，以及失败原因 / 成功时间 */
+  saveOk: boolean;
+  saveError: string;
+  lastSavedAt: string;
   /** 清空本地数据库并重启 */
   resetDatabase: () => Promise<void>;
   /** 发送时自动补校验和（手动 HEX 发送框 / 用例 raw 步骤） */
@@ -363,14 +367,26 @@ export const useStore = create<State>((set, get) => {
         suites: s.suites,
       };
     }
-    const all = Object.values(buckets);
+    const all =
+      Object.keys(buckets).length > 0
+        ? Object.values(buckets)
+        : [
+            {
+              subProducts: s.subProducts,
+              roles: s.roles,
+              protocols: s.protocols,
+              rules: s.rules,
+              cases: s.cases,
+              suites: s.suites,
+            },
+          ];
     return {
       products: s.products,
       subProducts: all.flatMap((b) => b.subProducts),
       roles: all.flatMap((b) => b.roles),
       protocols: all.flatMap((b) => b.protocols).map((p) => ({
         id: p.id,
-        productId: p.productId ?? s.activeProductId,
+        productId: p.productId ?? s.activeProductId ?? "",
         subProductId: p.subProductId ?? "",
         name: p.name,
         version: p.version,
@@ -399,8 +415,11 @@ export const useStore = create<State>((set, get) => {
     window.addEventListener("pagehide", syncFlushOnLeave);
   };
 
+  let saveSeq = 0;
+
   const scheduleSave = () => {
     ensureUnloadHook();
+    const seq = ++saveSeq;
     const sNow = get();
     try {
       if (sNow.activeProductId) localStorage.setItem("serialmind.activeProductId", sNow.activeProductId);
@@ -408,29 +427,45 @@ export const useStore = create<State>((set, get) => {
     } catch {
       /* noop */
     }
-    if (sNow.dbStatus !== "ready") return;
+    if (sNow.dbStatus !== "ready") {
+      const errMsg = sNow.dbError || "数据库尚未就绪";
+      set({ saveOk: false, saveError: errMsg, serialMsg: `保存失败：${errMsg}` });
+      return;
+    }
     try {
       // 1) 实时同步写入内存 SQLite，零延迟不丢修改
       saveWorkspace(buildWorkspacePayload());
     } catch (e) {
       const errMsg = e instanceof Error ? e.message || e.name : String(e ?? "未知错误");
       console.warn("[db] SQLite 写入失败", e);
-      set({ serialMsg: `保存失败：${errMsg}` });
+      set({ saveOk: false, saveError: errMsg, serialMsg: `保存失败：${errMsg}` });
       return;
     }
 
-    // 2) 异步合并落盘到 IndexedDB + localStorage 兜底，并防抖同步局域网快照
+    // 2) 异步合并落盘到本地文件 / IndexedDB / localStorage，并防抖同步局域网快照
     void flush()
       .then(() => {
+        if (seq !== saveSeq) return;
+        const now = new Date().toLocaleTimeString();
+        set((st) => ({
+          saveOk: true,
+          saveError: "",
+          lastSavedAt: now,
+          serialMsg:
+            st.serialMsg.startsWith("保存失败") || st.serialMsg === "正在保存协议…"
+              ? "协议已保存"
+              : st.serialMsg,
+        }));
         if (saveTimer) clearTimeout(saveTimer);
         saveTimer = setTimeout(() => {
           void get().syncWorkspaceToLan();
         }, 180);
       })
       .catch((e) => {
+        if (seq !== saveSeq) return;
         const errMsg = e instanceof Error ? e.message || e.name : String(e ?? "未知错误");
         console.warn("[db] 持久化失败", e);
-        set({ serialMsg: `保存失败：${errMsg}` });
+        set({ saveOk: false, saveError: errMsg, serialMsg: `保存失败：${errMsg}` });
       });
   };
 
@@ -458,6 +493,9 @@ export const useStore = create<State>((set, get) => {
   return {
     dbStatus: "loading",
     dbError: "",
+    saveOk: true,
+    saveError: "",
+    lastSavedAt: "",
     stopRequested: false,
     requestStop: () => set({ stopRequested: true, serialMsg: "正在停止…" }),
     autoChecksum: false,
@@ -727,7 +765,14 @@ export const useStore = create<State>((set, get) => {
           }
         })().catch(() => {});
       } catch (e) {
-        set({ dbStatus: "error", serialMsg: `数据库初始化失败：${(e as Error).message}` });
+        const errMsg = e instanceof Error ? e.message || e.name : String(e ?? "未知错误");
+        set({
+          dbStatus: "error",
+          dbError: errMsg,
+          saveOk: false,
+          saveError: errMsg,
+          serialMsg: `数据库初始化失败：${errMsg}`,
+        });
       }
     },
 
@@ -1266,7 +1311,7 @@ export const useStore = create<State>((set, get) => {
     updateProtocol: (id, patch) => {
       set((s) => ({
         protocols: s.protocols.map((p) => (p.id === id ? { ...p, ...patch, updatedAt: "刚刚" } : p)),
-        serialMsg: "协议已保存",
+        serialMsg: "正在保存协议…",
       }));
       scheduleSave();
     },

@@ -12,7 +12,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
 use serialport::{ClearBuffer, SerialPort, SerialPortType};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 enum ActiveTransport {
     Serial(Box<dyn SerialPort>),
@@ -1222,6 +1222,113 @@ fn lan_stop(state: State<'_, SerialState>) -> LanStatus {
     build_lan_status(&state)
 }
 
+const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ALPHA[((n >> 18) & 63) as usize] as char);
+        out.push(B64_ALPHA[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { B64_ALPHA[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64_ALPHA[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    let mut rev = [0xffu8; 256];
+    for (i, &c) in B64_ALPHA.iter().enumerate() {
+        rev[c as usize] = i as u8;
+    }
+    let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.len() % 4 != 0 {
+        return Err("Base64 长度无效".into());
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for i in 0..4 {
+            let b = chunk[i];
+            if b == b'=' {
+                pad += 1;
+                vals[i] = 0;
+            } else {
+                let v = rev[b as usize];
+                if v == 0xff {
+                    return Err("Base64 包含非法字符".into());
+                }
+                vals[i] = v;
+            }
+        }
+        let n = ((vals[0] as u32) << 18)
+            | ((vals[1] as u32) << 12)
+            | ((vals[2] as u32) << 6)
+            | (vals[3] as u32);
+        out.push(((n >> 16) & 0xff) as u8);
+        if pad < 2 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if pad < 1 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn db_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用数据目录: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    Ok(dir.join("serialmind.sqlite"))
+}
+
+#[tauri::command]
+fn db_load(app: AppHandle) -> Result<Option<String>, String> {
+    let path = db_file_path(&app)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("读取本地数据库文件失败: {e}"))?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(b64_encode(&bytes)))
+}
+
+#[tauri::command]
+fn db_save(app: AppHandle, b64: String) -> Result<String, String> {
+    let path = db_file_path(&app)?;
+    let bytes = b64_decode(&b64)?;
+    let tmp = path.with_extension("sqlite.tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("写入临时数据库文件失败: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        // Fallback copy+remove if rename across devices/locks failed
+        std::fs::write(&path, &bytes).map_err(|e2| format!("覆盖数据库文件失败: {e} / {e2}"))?;
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn db_wipe(app: AppHandle) -> Result<(), String> {
+    let path = db_file_path(&app)?;
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|e| format!("删除本地数据库文件失败: {e}"))?;
+    }
+    let tmp = path.with_extension("sqlite.tmp");
+    if tmp.exists() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(SerialState::default())
@@ -1236,7 +1343,10 @@ pub fn run() {
             lan_status,
             lan_start,
             lan_stop,
-            lan_sync_workspace
+            lan_sync_workspace,
+            db_load,
+            db_save,
+            db_wipe
         ])
         .run(tauri::generate_context!())
         .expect("error while running SerialMind");

@@ -115,6 +115,9 @@ export function CasePage() {
     connection,
     updateProtocol,
     openDialog,
+    saveOk,
+    saveError,
+    lastSavedAt,
   } = useStore();
 
   const [query, setQuery] = useState("");
@@ -122,22 +125,24 @@ export function CasePage() {
   const streamEndRef = useRef<HTMLDivElement | null>(null);
   const [collapsedActions, setCollapsedActions] = useState<Record<string, boolean>>({});
   const [streamHidden, setStreamHidden] = useState(false);
-  const [savedAt, setSavedAt] = useState("");
-  const firstSaveRef = useRef(true);
+  const [editedHere, setEditedHere] = useState(false);
+  const prevCaseIdRef = useRef<string | undefined>(undefined);
+  const prevCaseObjRef = useRef<typeof cases[number] | undefined>(undefined);
 
   const active = cases.find((c) => c.id === activeCaseId) ?? cases[0];
 
   useEffect(() => {
     setStreamHidden(false);
-    setSavedAt("");
-  }, [active?.id]);
-
-  useEffect(() => {
-    if (firstSaveRef.current) {
-      firstSaveRef.current = false;
+    if (prevCaseIdRef.current !== active?.id) {
+      prevCaseIdRef.current = active?.id;
+      prevCaseObjRef.current = active;
+      setEditedHere(false);
       return;
     }
-    setSavedAt(new Date().toLocaleTimeString());
+    if (active && prevCaseObjRef.current && prevCaseObjRef.current !== active) {
+      prevCaseObjRef.current = active;
+      setEditedHere(true);
+    }
   }, [active]);
 
   useEffect(() => {
@@ -381,11 +386,15 @@ export function CasePage() {
                       updateCase(active.id, { tags });
                     }}
                   />
-                  {savedAt && (
-                    <span className="tag-mini" style={{ color: "var(--green)" }} title="改动已自动保存到本地数据库">
-                      已自动保存 {savedAt}
+                  {!saveOk ? (
+                    <span className="tag-mini" style={{ color: "var(--red)" }} title={saveError}>
+                      保存失败：{saveError || "未知错误"}
                     </span>
-                  )}
+                  ) : editedHere && lastSavedAt ? (
+                    <span className="tag-mini" style={{ color: "var(--green)" }} title="改动已自动保存到本地数据库">
+                      已自动保存 {lastSavedAt}
+                    </span>
+                  ) : null}
                 </div>
               </div>
 
