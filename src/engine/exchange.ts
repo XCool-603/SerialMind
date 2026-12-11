@@ -31,6 +31,8 @@ export interface SerialMindExportBundle {
   exportedAt: string;
   appVersion: string;
   scope: ExportScope;
+  activeProductId?: string;
+  activeProtocolId?: string;
   note?: string;
   products: ProductItem[];
   subProducts: SubProductItem[];
@@ -103,11 +105,12 @@ export function buildExportBundle(opts: {
   products: ProductItem[];
   buckets: Record<string, BucketData>;
   activeProductId: string;
+  activeProtocolId?: string;
   protocolId?: string;
   quickSends?: QuickSendItem[];
   note?: string;
 }): SerialMindExportBundle {
-  const { scope, products, buckets, activeProductId, protocolId, quickSends, note } = opts;
+  const { scope, products, buckets, activeProductId, activeProtocolId, protocolId, quickSends, note } = opts;
   const now = new Date().toISOString();
 
   if (scope === "protocol") {
@@ -145,6 +148,8 @@ export function buildExportBundle(opts: {
       exportedAt: now,
       appVersion: APP_VERSION,
       scope: "product",
+      activeProductId,
+      activeProtocolId: activeProtocolId || protocolId,
       note: note ?? (prod ? `工作区导出：${prod.name}` : "工作区导出"),
       products: prod ? [cloneJson(prod)] : [],
       subProducts: cloneJson(b.subProducts),
@@ -174,6 +179,8 @@ export function buildExportBundle(opts: {
     exportedAt: now,
     appVersion: APP_VERSION,
     scope: "all",
+    activeProductId,
+    activeProtocolId: activeProtocolId || protocolId,
     note: note ?? `全量工作区导出（${products.length} 个产品/工作区）`,
     products: cloneJson(products),
     subProducts: cloneJson(allBuckets.flatMap((b) => b.subProducts)),
@@ -307,11 +314,15 @@ export function parseImportPayload(raw: string): ParseImportResult {
 
   const exportedAt = typeof obj.exportedAt === "string" ? obj.exportedAt : undefined;
   const appVersion = typeof obj.appVersion === "string" ? obj.appVersion : undefined;
+  const activeProductId = typeof obj.activeProductId === "string" && obj.activeProductId ? obj.activeProductId : undefined;
+  const activeProtocolId = typeof obj.activeProtocolId === "string" && obj.activeProtocolId ? obj.activeProtocolId : undefined;
   const bundle: SerialMindExportBundle = {
     schema: BUNDLE_SCHEMA,
     exportedAt: exportedAt ?? "",
     appVersion: appVersion ?? "",
     scope,
+    activeProductId,
+    activeProtocolId,
     note: typeof obj.note === "string" ? obj.note : undefined,
     products,
     subProducts,
@@ -458,6 +469,29 @@ function remapBucketEntities(params: {
   return { subProducts, roles, protocols, rules, cases, suites };
 }
 
+/** 生成忽略导出时间戳与临时激活游标的工作区内容指纹，避免局域网同步误判或回环 */
+export function workspaceContentKey(rawOrBundle: string | SerialMindExportBundle): string {
+  try {
+    const obj =
+      typeof rawOrBundle === "string"
+        ? (JSON.parse(rawOrBundle) as Partial<SerialMindExportBundle>)
+        : rawOrBundle;
+    if (!obj || typeof obj !== "object") return String(rawOrBundle ?? "");
+    return JSON.stringify({
+      products: obj.products ?? [],
+      subProducts: obj.subProducts ?? [],
+      roles: obj.roles ?? [],
+      protocols: obj.protocols ?? [],
+      rules: obj.rules ?? [],
+      cases: obj.cases ?? [],
+      suites: obj.suites ?? [],
+      quickSends: obj.quickSends ?? null,
+    });
+  } catch {
+    return typeof rawOrBundle === "string" ? rawOrBundle.trim() : "";
+  }
+}
+
 /** 将解析后的 Bundle 合并或覆盖到现有工作区结构，返回新状态与统计信息 */
 export function applyImportBundle(opts: {
   products: ProductItem[];
@@ -466,11 +500,13 @@ export function applyImportBundle(opts: {
   bundle: SerialMindExportBundle;
   mode: ImportMode;
   mergeIntoActiveProduct?: boolean;
+  preferBundleSelection?: boolean;
   makeId?: () => string;
 }): {
   products: ProductItem[];
   buckets: Record<string, BucketData>;
   nextActiveProductId: string;
+  nextActiveProtocolId?: string;
   importedProtocols: number;
   importedCases: number;
   importedProducts: number;
@@ -482,6 +518,7 @@ export function applyImportBundle(opts: {
     bundle,
     mode,
     mergeIntoActiveProduct = false,
+    preferBundleSelection = false,
     makeId = defaultMakeId,
   } = opts;
 
@@ -523,10 +560,22 @@ export function applyImportBundle(opts: {
           suites: cloneJson(bundle.suites.filter((s) => s.productId === p.id)),
         };
       }
+      const bundlePid = bundle.activeProductId && nextBuckets[bundle.activeProductId] ? bundle.activeProductId : "";
+      const nextActiveProductId = preferBundleSelection
+        ? bundlePid || (nextBuckets[activeProductId] ? activeProductId : firstId)
+        : nextBuckets[activeProductId]
+          ? activeProductId
+          : bundlePid || firstId;
+      const targetBucket = nextBuckets[nextActiveProductId];
+      const nextActiveProtocolId =
+        bundle.activeProtocolId && targetBucket?.protocols.some((p) => p.id === bundle.activeProtocolId)
+          ? bundle.activeProtocolId
+          : undefined;
       return {
         products: nextProducts,
         buckets: nextBuckets,
-        nextActiveProductId: nextBuckets[activeProductId] ? activeProductId : firstId,
+        nextActiveProductId,
+        nextActiveProtocolId,
         importedProtocols: bundle.protocols.length,
         importedCases: bundle.cases.length,
         importedProducts: nextProducts.length,

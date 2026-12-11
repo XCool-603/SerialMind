@@ -125,6 +125,8 @@ export interface LanInfo {
   httpsRunning?: boolean;
   httpsPort?: number;
   tcpPort?: number;
+  workspaceSeq?: number;
+  hasWorkspace?: boolean;
   ips?: string[];
 }
 

@@ -3,6 +3,7 @@ import {
   applyImportBundle,
   buildExportBundle,
   parseImportPayload,
+  workspaceContentKey,
   type BucketData,
 } from "../src/engine/exchange";
 import { CRANE_PROTOCOL, type PdlProtocol } from "../src/engine/pdl";
@@ -165,5 +166,38 @@ assert.equal(hasColumn(d, "product", "default_header"), true);
 assert.equal(hasColumn(d, "product", "default_checksum"), true);
 assert.equal(hasColumn(d, "product", "sort_order"), true);
 d.close();
+
+// 7. 局域网协同：workspaceContentKey 忽略 exportedAt/游标差异，preferBundleSelection 优先选中宿主当前产品
+const bLan1 = buildExportBundle({
+  scope: "all",
+  products: [
+    { id: "empty-prod", name: "默认工作区" },
+    { id: "host-prod", name: "盛唐御驾" },
+  ],
+  buckets: {
+    "empty-prod": { subProducts: [], roles: [], protocols: [], rules: [], cases: [], suites: [] },
+    "host-prod": { ...buckets["prod-1"], protocols: [{ ...protoA, id: "p-host", productId: "host-prod", name: "心跳应答" }] },
+  },
+  activeProductId: "host-prod",
+  activeProtocolId: "p-host",
+});
+const bLan2 = { ...bLan1, exportedAt: "2099-01-01T00:00:00.000Z", activeProductId: "empty-prod" };
+assert.equal(workspaceContentKey(JSON.stringify(bLan1)), workspaceContentKey(bLan2));
+
+const parsedLan = parseImportPayload(JSON.stringify(bLan1));
+assert.equal(parsedLan.ok, true);
+if (parsedLan.ok) {
+  const synced = applyImportBundle({
+    products: [{ id: "empty-prod", name: "默认工作区" }],
+    buckets: { "empty-prod": { subProducts: [], roles: [], protocols: [], rules: [], cases: [], suites: [] } },
+    activeProductId: "empty-prod",
+    bundle: parsedLan.bundle,
+    mode: "replace",
+    preferBundleSelection: true,
+    makeId,
+  });
+  assert.equal(synced.nextActiveProductId, "host-prod");
+  assert.equal(synced.nextActiveProtocolId, "p-host");
+}
 
 console.log("[test-exchange] OK: export/import bundle, UUID remap merge, replace, and migrate persistence passed.");

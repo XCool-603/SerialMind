@@ -56,6 +56,7 @@ struct LanShared {
     tcp_stop: Mutex<Option<Arc<AtomicBool>>>,
     tcp_port: Mutex<u16>,
     workspace_json: Mutex<String>,
+    workspace_seq: AtomicU64,
     rx_seq: AtomicU64,
     rx_ring: Mutex<VecDeque<RxChunk>>,
     bridge_clients: Mutex<Vec<TcpStream>>,
@@ -74,6 +75,7 @@ impl Default for LanShared {
             tcp_stop: Mutex::new(None),
             tcp_port: Mutex::new(0),
             workspace_json: Mutex::new("{}".to_string()),
+            workspace_seq: AtomicU64::new(0),
             rx_seq: AtomicU64::new(0),
             rx_ring: Mutex::new(VecDeque::with_capacity(512)),
             bridge_clients: Mutex::new(Vec::new()),
@@ -494,10 +496,14 @@ fn lan_status(state: State<'_, SerialState>) -> LanStatus {
 }
 
 #[tauri::command]
-fn lan_sync_workspace(state: State<'_, SerialState>, json: String) -> Result<(), String> {
+fn lan_sync_workspace(state: State<'_, SerialState>, json: String) -> Result<u64, String> {
     let mut guard = state.lan.workspace_json.lock().map_err(|e| e.to_string())?;
+    if *guard == json {
+        return Ok(state.lan.workspace_seq.load(Ordering::SeqCst));
+    }
     *guard = json;
-    Ok(())
+    let seq = state.lan.workspace_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(seq)
 }
 
 fn mime_for_path(path: &str) -> &'static str {
@@ -755,6 +761,15 @@ fn handle_http_stream<S: Read + Write>(
             let https_running = lan.https_running.load(Ordering::SeqCst);
             let https_port = *lan.https_port.lock().unwrap_or_else(|e| e.into_inner());
             let tcp_port = *lan.tcp_port.lock().unwrap_or_else(|e| e.into_inner());
+            let ws_seq = lan.workspace_seq.load(Ordering::SeqCst);
+            let has_ws = lan
+                .workspace_json
+                .lock()
+                .map(|g| {
+                    let t = g.trim();
+                    !t.is_empty() && t != "{}"
+                })
+                .unwrap_or(false);
             let info = serde_json::json!({
                 "ok": true,
                 "app": "SerialMind",
@@ -765,6 +780,8 @@ fn handle_http_stream<S: Read + Write>(
                 "httpsRunning": https_running,
                 "httpsPort": https_port,
                 "tcpPort": tcp_port,
+                "workspaceSeq": ws_seq,
+                "hasWorkspace": has_ws,
                 "ips": collect_local_ips(),
             });
             send_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", info.to_string().as_bytes());
@@ -779,11 +796,21 @@ fn handle_http_stream<S: Read + Write>(
                 send_http_response(&mut stream, 400, "Bad Request", "application/json", br#"{"ok":false,"error":"invalid json"}"#);
                 return;
             }
-            if let Ok(mut g) = lan.workspace_json.lock() {
-                *g = text.clone();
-            }
+            let seq = {
+                if let Ok(mut g) = lan.workspace_json.lock() {
+                    if *g != text {
+                        *g = text.clone();
+                        lan.workspace_seq.fetch_add(1, Ordering::SeqCst) + 1
+                    } else {
+                        lan.workspace_seq.load(Ordering::SeqCst)
+                    }
+                } else {
+                    lan.workspace_seq.load(Ordering::SeqCst)
+                }
+            };
             let _ = app.emit("lan://workspace-updated", text);
-            send_http_response(&mut stream, 200, "OK", "application/json", br#"{"ok":true}"#);
+            let resp = serde_json::json!({"ok": true, "workspaceSeq": seq}).to_string();
+            send_http_response(&mut stream, 200, "OK", "application/json", resp.as_bytes());
         }
         ("GET", "/api/serial/ports") => match enum_ports_internal() {
             Ok(list) => {
@@ -1069,7 +1096,9 @@ fn lan_start(
                     let pn_t = pn_c.clone();
                     let lan_t = lan_c.clone();
                     std::thread::spawn(move || {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                         handle_http_stream(&app_t, stream, &tr_t, &al_t, &pn_t, &lan_t);
                     });
                 }
@@ -1115,11 +1144,14 @@ fn lan_start(
                         let pn_t = pn_s.clone();
                         let lan_t = lan_s.clone();
                         std::thread::spawn(move || {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                             if let Ok(conn) = ServerConnection::new(cfg) {
-                                let tls_stream = StreamOwned::new(conn, stream);
-                                handle_http_stream(&app_t, tls_stream, &tr_t, &al_t, &pn_t, &lan_t);
+                                let mut tls_stream = StreamOwned::new(conn, stream);
+                                handle_http_stream(&app_t, &mut tls_stream, &tr_t, &al_t, &pn_t, &lan_t);
+                                tls_stream.conn.send_close_notify();
+                                let _ = tls_stream.flush();
                             }
                         });
                     }

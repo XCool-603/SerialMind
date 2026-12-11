@@ -31,6 +31,7 @@ import {
   applyImportBundle,
   buildExportBundle,
   parseImportPayload,
+  workspaceContentKey,
   type ExportScope,
   type ImportMode,
 } from "./exchange";
@@ -317,10 +318,14 @@ interface State {
   exportBundleJson: (scope: ExportScope, protocolId?: string) => string;
   importBundleJson: (
     raw: string,
-    opts?: { mode?: ImportMode; mergeIntoActiveProduct?: boolean },
+    opts?: { mode?: ImportMode; mergeIntoActiveProduct?: boolean; skipLanSync?: boolean; preferBundleSelection?: boolean },
   ) => { ok: true; message: string } | { ok: false; error: string };
   syncWorkspaceToLan: () => Promise<void>;
-  pullWorkspaceFromLan: (baseUrl: string, mode?: ImportMode) => Promise<{ ok: boolean; message: string }>;
+  pullWorkspaceFromLan: (
+    baseUrl: string,
+    mode?: ImportMode,
+    opts?: { skipLanSync?: boolean; preferBundleSelection?: boolean; remoteSeq?: number; silent?: boolean },
+  ) => Promise<{ ok: boolean; message: string }>;
   pushWorkspaceToRemoteLan: (baseUrl: string) => Promise<{ ok: boolean; message: string }>;
 }
 
@@ -416,8 +421,63 @@ export const useStore = create<State>((set, get) => {
   };
 
   let saveSeq = 0;
+  let lanSyncTimer: ReturnType<typeof setInterval> | null = null;
+  let lanServerConfirmed = false;
+  let lastLanSeq = (() => {
+    if (typeof localStorage === "undefined") return -1;
+    const raw = localStorage.getItem("serialmind.lanLastSeq");
+    const n = raw !== null ? Number(raw) : NaN;
+    return Number.isFinite(n) ? n : -1;
+  })();
+  let lastLanDigest = "";
 
-  const scheduleSave = () => {
+  const rememberLanSyncState = (seq: number, digest: string) => {
+    lastLanSeq = seq;
+    lastLanDigest = digest;
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem("serialmind.lanLastSeq", String(seq));
+        if (digest) localStorage.setItem("serialmind.lanLastDigest", digest);
+      }
+    } catch {
+      /* noop */
+    }
+  };
+
+  const startLanAutoSync = (baseUrl: string) => {
+    if (typeof window === "undefined") return;
+    if (lanSyncTimer) clearInterval(lanSyncTimer);
+    const clean = baseUrl.trim().replace(/\/+$/, "");
+    let syncing = false;
+    lanSyncTimer = setInterval(() => {
+      if (syncing) return;
+      const st = get();
+      if (st.dbStatus !== "ready" || st.running) return;
+      syncing = true;
+      void (async () => {
+        try {
+          const info = await serialApi.fetchLanInfo(clean);
+          if (!info || !info.hasWorkspace) return;
+          const remoteSeq = Number(info.workspaceSeq ?? 0);
+          const curEmpty = get().protocols.length === 0 && get().cases.length === 0;
+          if (remoteSeq !== lastLanSeq || curEmpty) {
+            await get().pullWorkspaceFromLan(clean, "replace", {
+              skipLanSync: true,
+              preferBundleSelection: true,
+              remoteSeq,
+              silent: !curEmpty,
+            });
+          }
+        } catch {
+          /* noop */
+        } finally {
+          syncing = false;
+        }
+      })();
+    }, 3000);
+  };
+
+  const scheduleSave = (skipLanPush = false) => {
     ensureUnloadHook();
     const seq = ++saveSeq;
     const sNow = get();
@@ -456,10 +516,12 @@ export const useStore = create<State>((set, get) => {
               ? "协议已保存"
               : st.serialMsg,
         }));
-        if (saveTimer) clearTimeout(saveTimer);
-        saveTimer = setTimeout(() => {
-          void get().syncWorkspaceToLan();
-        }, 180);
+        if (!skipLanPush) {
+          if (saveTimer) clearTimeout(saveTimer);
+          saveTimer = setTimeout(() => {
+            void get().syncWorkspaceToLan();
+          }, 180);
+        }
       })
       .catch((e) => {
         if (seq !== saveSeq) return;
@@ -743,24 +805,71 @@ export const useStore = create<State>((set, get) => {
           }
         }
 
-        // 局域网初始化联动：桌面端推送快照 + 监听更新；浏览器客户端若本地无数据则自动拉取主机工作区
+        // 局域网初始化联动：桌面端推送快照 + 监听更新；局域网网页/远程客户端自动拉取并开启后台增量同步
         void (async () => {
           if (serialApi.isTauri()) {
             await get().syncWorkspaceToLan();
             const { listen } = await import("@tauri-apps/api/event");
             await listen<string>("lan://workspace-updated", (e) => {
               if (typeof e.payload !== "string" || !e.payload.trim()) return;
-              const cur = get().exportBundleJson("all");
-              if (e.payload === cur) return;
-              const res = get().importBundleJson(e.payload, { mode: "replace" });
+              const incomingKey = workspaceContentKey(e.payload);
+              const curKey = workspaceContentKey(get().exportBundleJson("all"));
+              if (incomingKey === curKey) return;
+              const res = get().importBundleJson(e.payload, {
+                mode: "replace",
+                skipLanSync: true,
+                preferBundleSelection: true,
+              });
               if (res.ok) {
+                lastLanDigest = incomingKey;
                 set({ serialMsg: `局域网同步：${res.message}` });
               }
             });
-          } else if (await serialApi.probeLanServer("")) {
-            const s = get();
-            if (s.protocols.length === 0 && s.cases.length === 0) {
-              await get().pullWorkspaceFromLan("", "replace");
+            // 若另一台桌面端配置了远程局域网主机（且本机未充当宿主），同步远程主机协议并保持轮询
+            const remote = serialApi.getLanRemoteBase();
+            if (remote) {
+              try {
+                const { invoke } = await import("@tauri-apps/api/core");
+                const st = await invoke<{ httpRunning?: boolean }>("lan_status");
+                if (!st?.httpRunning) {
+                  const info = await serialApi.fetchLanInfo(remote);
+                  if (info?.hasWorkspace) {
+                    const remoteSeq = Number(info.workspaceSeq ?? 0);
+                    const emptyLocal = get().protocols.length === 0 && get().cases.length === 0;
+                    if (emptyLocal || remoteSeq !== lastLanSeq) {
+                      await get().pullWorkspaceFromLan(remote, "replace", {
+                        skipLanSync: true,
+                        preferBundleSelection: true,
+                        remoteSeq,
+                        silent: !emptyLocal,
+                      });
+                    }
+                    startLanAutoSync(remote);
+                  }
+                }
+              } catch {
+                /* noop */
+              }
+            }
+          } else {
+            const base = serialApi.resolveLanApiBase();
+            if (base !== null) {
+              const info = await serialApi.fetchLanInfo(base);
+              if (info) {
+                lanServerConfirmed = true;
+                if (info.hasWorkspace) {
+                  const remoteSeq = Number(info.workspaceSeq ?? 0);
+                  const emptyLocal = get().protocols.length === 0 && get().cases.length === 0;
+                  if (emptyLocal || remoteSeq !== lastLanSeq) {
+                    await get().pullWorkspaceFromLan(base, "replace", {
+                      skipLanSync: true,
+                      preferBundleSelection: true,
+                      remoteSeq,
+                    });
+                  }
+                }
+                startLanAutoSync(base);
+              }
             }
           }
         })().catch(() => {});
@@ -1754,19 +1863,23 @@ export const useStore = create<State>((set, get) => {
 
   exportBundleJson: (scope, protocolId) => {
     const s = get();
-    buckets[s.activeProductId] = {
-      subProducts: s.subProducts,
-      roles: s.roles,
-      protocols: s.protocols,
-      rules: s.rules,
-      cases: s.cases,
-      suites: s.suites,
-    };
+    const bucketKey = s.activeProductId || s.products[0]?.id || "";
+    if (bucketKey) {
+      buckets[bucketKey] = {
+        subProducts: s.subProducts,
+        roles: s.roles,
+        protocols: s.protocols,
+        rules: s.rules,
+        cases: s.cases,
+        suites: s.suites,
+      };
+    }
     const bundle = buildExportBundle({
       scope,
       products: s.products,
       buckets,
-      activeProductId: s.activeProductId,
+      activeProductId: bucketKey,
+      activeProtocolId: s.activeProtocolId,
       protocolId: protocolId ?? s.activeProtocolId,
       quickSends: s.quickSends,
     });
@@ -1777,14 +1890,16 @@ export const useStore = create<State>((set, get) => {
     const parsed = parseImportPayload(raw);
     if (!parsed.ok) return { ok: false, error: parsed.error };
     const s = get();
-    buckets[s.activeProductId] = {
-      subProducts: s.subProducts,
-      roles: s.roles,
-      protocols: s.protocols,
-      rules: s.rules,
-      cases: s.cases,
-      suites: s.suites,
-    };
+    if (s.activeProductId) {
+      buckets[s.activeProductId] = {
+        subProducts: s.subProducts,
+        roles: s.roles,
+        protocols: s.protocols,
+        rules: s.rules,
+        cases: s.cases,
+        suites: s.suites,
+      };
+    }
     const applied = applyImportBundle({
       products: s.products,
       buckets,
@@ -1792,6 +1907,7 @@ export const useStore = create<State>((set, get) => {
       bundle: parsed.bundle,
       mode: opts?.mode ?? "merge",
       mergeIntoActiveProduct: opts?.mergeIntoActiveProduct ?? false,
+      preferBundleSelection: opts?.preferBundleSelection ?? false,
       makeId: uuid,
     });
     for (const k of Object.keys(buckets)) delete buckets[k];
@@ -1812,6 +1928,16 @@ export const useStore = create<State>((set, get) => {
       saveQuickSends(nextQuickSends);
     }
 
+    const nextActiveProtocolId =
+      (applied.nextActiveProtocolId && b.protocols.some((p) => p.id === applied.nextActiveProtocolId)
+        ? applied.nextActiveProtocolId
+        : undefined) ??
+      b.protocols.find((p) => p.id === s.activeProtocolId)?.id ??
+      b.protocols.find((p) => p.id === sp?.protocolId)?.id ??
+      b.protocols.find((p) => p.subProductId === sp?.id)?.id ??
+      b.protocols[0]?.id ??
+      "";
+
     set({
       products: applied.products,
       activeProductId: nextPid,
@@ -1820,11 +1946,7 @@ export const useStore = create<State>((set, get) => {
       roles: b.roles,
       activeRoleId: b.roles[0]?.id ?? "",
       protocols: b.protocols,
-      activeProtocolId:
-        b.protocols.find((p) => p.id === sp?.protocolId)?.id ??
-        b.protocols.find((p) => p.subProductId === sp?.id)?.id ??
-        b.protocols[0]?.id ??
-        "",
+      activeProtocolId: nextActiveProtocolId,
       rules: b.rules,
       cases: b.cases,
       suites: b.suites,
@@ -1833,7 +1955,7 @@ export const useStore = create<State>((set, get) => {
       quickSends: nextQuickSends,
       serialMsg: `已导入 ${applied.importedProtocols} 份协议 · ${applied.importedCases} 条用例`,
     });
-    scheduleSave();
+    scheduleSave(Boolean(opts?.skipLanSync));
     return {
       ok: true,
       message: `已导入 ${applied.importedProtocols} 份协议、${applied.importedCases} 条用例（工作区数：${applied.products.length}）`,
@@ -1842,19 +1964,44 @@ export const useStore = create<State>((set, get) => {
 
   syncWorkspaceToLan: async () => {
     try {
-      const { isTauri, resolveLanApiBase, probeLanServer } = await import("./serial");
+      const { isTauri, resolveLanApiBase, getLanRemoteBase } = await import("./serial");
       const json = get().exportBundleJson("all");
+      const digest = workspaceContentKey(json);
       if (isTauri()) {
         const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("lan_sync_workspace", { json });
+        const seq = await invoke<number>("lan_sync_workspace", { json });
+        rememberLanSyncState(Number(seq ?? lastLanSeq), digest);
+        // 若另一台桌面端指向远程局域网宿主且本机未开服，也同步推给远程宿主
+        const remote = getLanRemoteBase();
+        if (remote) {
+          const st = await invoke<{ httpRunning?: boolean }>("lan_status").catch(() => ({ httpRunning: false }));
+          if (!st?.httpRunning) {
+            await fetch(`${remote}/api/workspace`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: json,
+              signal: AbortSignal.timeout(6000),
+            }).catch(() => {});
+          }
+        }
       } else {
         const base = resolveLanApiBase();
-        if (base !== null && (await probeLanServer(base))) {
-          await fetch(`${base}/api/workspace`, {
+        if (base !== null) {
+          if (base === "" && !lanServerConfirmed) {
+            const { probeLanServer } = await import("./serial");
+            lanServerConfirmed = await probeLanServer("");
+            if (!lanServerConfirmed) return;
+          }
+          const resp = await fetch(`${base}/api/workspace`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: json,
-          }).catch(() => {});
+            signal: AbortSignal.timeout(6000),
+          }).catch(() => null);
+          if (resp?.ok) {
+            const j = (await resp.json().catch(() => ({}))) as { workspaceSeq?: number };
+            rememberLanSyncState(typeof j.workspaceSeq === "number" ? j.workspaceSeq : lastLanSeq, digest);
+          }
         }
       }
     } catch {
@@ -1862,10 +2009,10 @@ export const useStore = create<State>((set, get) => {
     }
   },
 
-  pullWorkspaceFromLan: async (baseUrl, mode = "merge") => {
+  pullWorkspaceFromLan: async (baseUrl, mode = "merge", opts) => {
     try {
       const clean = baseUrl.trim().replace(/\/+$/, "");
-      const resp = await fetch(`${clean}/api/workspace`, { signal: AbortSignal.timeout(3000) });
+      const resp = await fetch(`${clean}/api/workspace`, { signal: AbortSignal.timeout(8000) });
       if (!resp.ok) {
         return { ok: false, message: `拉取失败（HTTP ${resp.status}）` };
       }
@@ -1873,9 +2020,24 @@ export const useStore = create<State>((set, get) => {
       if (!text.trim() || text.trim() === "{}") {
         return { ok: false, message: "远程主机工作区为空" };
       }
-      const res = get().importBundleJson(text, { mode });
+      const incomingDigest = workspaceContentKey(text);
+      const targetSeq = opts?.remoteSeq ?? lastLanSeq;
+      if (opts?.silent && incomingDigest === workspaceContentKey(get().exportBundleJson("all"))) {
+        rememberLanSyncState(targetSeq, incomingDigest);
+        return { ok: true, message: "工作区已是最新" };
+      }
+      const res = get().importBundleJson(text, {
+        mode,
+        skipLanSync: opts?.skipLanSync ?? true,
+        preferBundleSelection: opts?.preferBundleSelection ?? true,
+      });
       if (!res.ok) return { ok: false, message: res.error };
-      set({ serialMsg: `已从局域网拉取：${res.message}` });
+      rememberLanSyncState(targetSeq, incomingDigest);
+      lanServerConfirmed = true;
+      if (clean || !serialApi.isTauri()) {
+        startLanAutoSync(clean);
+      }
+      set({ serialMsg: `已从局域网同步：${res.message}` });
       return { ok: true, message: res.message };
     } catch (e) {
       return { ok: false, message: `拉取失败：${(e as Error).message}` };
@@ -1890,11 +2052,16 @@ export const useStore = create<State>((set, get) => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: json,
-        signal: AbortSignal.timeout(3000),
+        signal: AbortSignal.timeout(8000),
       });
       if (!resp.ok) {
         return { ok: false, message: `推送失败（HTTP ${resp.status}）` };
       }
+      const j = (await resp.json().catch(() => ({}))) as { workspaceSeq?: number };
+      rememberLanSyncState(
+        typeof j.workspaceSeq === "number" ? j.workspaceSeq : lastLanSeq,
+        workspaceContentKey(json),
+      );
       set({ serialMsg: "已将本地全部工作区推送到局域网主机" });
       return { ok: true, message: "推送成功" };
     } catch (e) {
