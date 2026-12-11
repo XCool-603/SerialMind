@@ -17,7 +17,8 @@
   align-items: center;
   gap: 10px;
   border-bottom: 1px solid var(--line-3);
-  overflow: hidden;
+  position: relative;
+  z-index: 60;
 }
 
 .brand {
