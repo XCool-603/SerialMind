@@ -3,16 +3,49 @@ import { Icon, IC } from "./Icon";
 import { useStore } from "../engine/store";
 import {
   fetchLanInfo,
-  getLanRemoteBase,
   hasWebSerial,
   isTauri,
   LAN_ATTACH_PORT,
   loadTcpTargets,
-  probeLanServer,
   saveTcpTarget,
-  setLanRemoteBase,
   WEB_SERIAL_PORT,
 } from "../engine/serial";
+
+export const LAN_SERVER_CFG_KEY = "serialmind.lanServerCfg";
+
+export interface LanServerSavedCfg {
+  autoStart: boolean;
+  httpPort: number;
+  httpsPort: number;
+  tcpPort: number;
+}
+
+export function loadLanServerCfg(): LanServerSavedCfg {
+  const def: LanServerSavedCfg = { autoStart: false, httpPort: 8088, httpsPort: 8443, tcpPort: 9000 };
+  if (typeof localStorage === "undefined") return def;
+  try {
+    const raw = localStorage.getItem(LAN_SERVER_CFG_KEY);
+    if (!raw) return def;
+    const parsed = JSON.parse(raw) as Partial<LanServerSavedCfg>;
+    return {
+      autoStart: Boolean(parsed.autoStart),
+      httpPort: Number(parsed.httpPort) || 8088,
+      httpsPort: Number(parsed.httpsPort) || 8443,
+      tcpPort: typeof parsed.tcpPort === "number" ? parsed.tcpPort : 9000,
+    };
+  } catch {
+    return def;
+  }
+}
+
+export function saveLanServerCfg(cfg: LanServerSavedCfg): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(LAN_SERVER_CFG_KEY, JSON.stringify(cfg));
+  } catch {
+    /* noop */
+  }
+}
 
 interface LanStatusPayload {
   httpRunning: boolean;
@@ -32,8 +65,9 @@ export function LanModal() {
   const connectPort = useStore((s) => s.connectPort);
   const refreshPorts = useStore((s) => s.refreshPorts);
   const syncWorkspaceToLan = useStore((s) => s.syncWorkspaceToLan);
-  const pullWorkspaceFromLan = useStore((s) => s.pullWorkspaceFromLan);
-  const pushWorkspaceToRemoteLan = useStore((s) => s.pushWorkspaceToRemoteLan);
+  const products = useStore((s) => s.products);
+  const protocols = useStore((s) => s.protocols);
+  const activeProductId = useStore((s) => s.activeProductId);
 
   const inTauri = isTauri();
   const isHttpInsecure =
@@ -43,28 +77,23 @@ export function LanModal() {
     !window.isSecureContext &&
     !hasWebSerial();
 
+  const savedInit = loadLanServerCfg();
   const [status, setStatus] = useState<LanStatusPayload | null>(null);
-  const [httpPort, setHttpPort] = useState(8088);
-  const [httpsPort, setHttpsPort] = useState(8443);
-  const [tcpBridgePort, setTcpBridgePort] = useState(9000);
+  const [autoStart, setAutoStart] = useState(savedInit.autoStart);
+  const [httpPort, setHttpPort] = useState(savedInit.httpPort);
+  const [httpsPort, setHttpsPort] = useState(savedInit.httpsPort);
+  const [tcpBridgePort, setTcpBridgePort] = useState(savedInit.tcpPort);
   const [hostHttpsPort, setHostHttpsPort] = useState<number>(8443);
+  const [hostHasPort, setHostHasPort] = useState<string>("");
   const [busy, setBusy] = useState(false);
 
-  const defaultRemote = (() => {
-    const saved = getLanRemoteBase();
-    if (saved) return saved;
-    if (!inTauri && typeof window !== "undefined" && /^https?:$/.test(window.location.protocol)) {
-      return window.location.origin;
-    }
-    return "http://192.168.1.50:8088";
-  })();
-
-  const [remoteUrl, setRemoteUrl] = useState(defaultRemote);
   const [tcpHost, setTcpHost] = useState("192.168.1.100");
   const [tcpTargetPort, setTcpTargetPort] = useState(9000);
   const [tcpList, setTcpList] = useState<string[]>(() => loadTcpTargets());
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [copiedUrl, setCopiedUrl] = useState("");
+
+  const activeProdName = products.find((p) => p.id === activeProductId)?.name ?? products[0]?.name ?? "默认工作区";
 
   const refreshStatus = async () => {
     if (inTauri) {
@@ -79,10 +108,13 @@ export function LanModal() {
     }
     const info = await fetchLanInfo("");
     if (info?.httpsPort) setHostHttpsPort(info.httpsPort);
+    setHostHasPort(info?.connected && info?.portName ? info.portName : "");
   };
 
   useEffect(() => {
     if (!open) return;
+    const cfg = loadLanServerCfg();
+    setAutoStart(cfg.autoStart);
     setTcpList(loadTcpTargets());
     void refreshStatus();
   }, [open]);
@@ -98,7 +130,9 @@ export function LanModal() {
       if (status?.httpRunning) {
         const st = await invoke<LanStatusPayload>("lan_stop");
         setStatus(st);
-        setMsg({ ok: true, text: "已停止本机局域网服务" });
+        saveLanServerCfg({ autoStart: false, httpPort, httpsPort, tcpPort: tcpBridgePort });
+        setAutoStart(false);
+        setMsg({ ok: true, text: "已停止本机局域网服务（已同时关闭开机自启）" });
       } else {
         await syncWorkspaceToLan();
         const st = await invoke<LanStatusPayload>("lan_start", {
@@ -107,9 +141,11 @@ export function LanModal() {
           tcpPort: tcpBridgePort > 0 ? tcpBridgePort : null,
         });
         setStatus(st);
+        saveLanServerCfg({ autoStart: true, httpPort, httpsPort, tcpPort: tcpBridgePort });
+        setAutoStart(true);
         setMsg({
           ok: true,
-          text: `局域网服务已启动：HTTPS :${st.httpsPort} · HTTP :${st.httpPort}${st.tcpRunning ? ` · TCP :${st.tcpPort}` : ""}`,
+          text: `局域网已开启：同事打开下方地址即可直接使用本机协议库（下次启动软件将自动开启）`,
         });
       }
     } catch (e) {
@@ -117,6 +153,11 @@ export function LanModal() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleToggleAutoStart = (checked: boolean) => {
+    setAutoStart(checked);
+    saveLanServerCfg({ autoStart: checked, httpPort, httpsPort, tcpPort: tcpBridgePort });
   };
 
   const handleCopy = async (u: string) => {
@@ -139,38 +180,9 @@ export function LanModal() {
     window.location.href = `https://${window.location.hostname}:${hostHttpsPort}${window.location.hash || ""}`;
   };
 
-  const handleProbeRemote = async () => {
-    setBusy(true);
-    setLanRemoteBase(remoteUrl);
-    const ok = await probeLanServer(remoteUrl.replace(/\/+$/, ""));
-    setBusy(false);
-    if (ok) {
-      setMsg({ ok: true, text: `已连通局域网主机 ${remoteUrl}，可随时拉取/推送工作区配置` });
-    } else {
-      setMsg({ ok: false, text: `无法连接到 ${remoteUrl}/api/info，请检查主机服务是否开启及防火墙放行` });
-    }
-  };
-
   const handleConnectRemoteAttach = async () => {
-    setLanRemoteBase(remoteUrl);
     await connectPort(LAN_ATTACH_PORT);
     setOpen(false);
-  };
-
-  const handlePull = async (mode: "merge" | "replace") => {
-    setBusy(true);
-    setLanRemoteBase(remoteUrl);
-    const res = await pullWorkspaceFromLan(remoteUrl, mode);
-    setBusy(false);
-    setMsg({ ok: res.ok, text: res.message });
-  };
-
-  const handlePush = async () => {
-    setBusy(true);
-    setLanRemoteBase(remoteUrl);
-    const res = await pushWorkspaceToRemoteLan(remoteUrl);
-    setBusy(false);
-    setMsg({ ok: res.ok, text: res.message });
   };
 
   const handleConnectTcp = async (target?: string) => {
@@ -188,15 +200,15 @@ export function LanModal() {
 
   return (
     <div className="modal-mask" onClick={() => setOpen(false)}>
-      <div className="modal" style={{ width: 760, maxHeight: "88vh" }} onClick={(e) => e.stopPropagation()}>
+      <div className="modal" style={{ width: 720, maxHeight: "88vh" }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <span className="modal-icon" style={{ background: "var(--bg-blue)" }}>
             <Icon cp={IC.link} size={13} color="var(--accent)" />
           </span>
           <div style={{ flex: 1 }}>
-            <div className="modal-title">局域网协同与连接中心</div>
+            <div className="modal-title">局域网访问与网络串口</div>
             <div className="modal-sub">
-              局域网同事用浏览器打开 HTTPS 地址后即可直连自己电脑的本地 COM 口 · 同步协议与用例 · 支持 TCP 串口服务器
+              谁开启局域网服务，网页端就直接使用谁的协议库（自动实时跟随，无需同步） · 同事浏览器直连自己电脑的本地 COM 口
             </div>
           </div>
           <button className="modal-close" onClick={() => setOpen(false)}>
@@ -204,7 +216,7 @@ export function LanModal() {
           </button>
         </div>
 
-        <div className="modal-body" style={{ padding: "12px 16px", gap: 12, maxHeight: "72vh", overflowY: "auto" }}>
+        <div className="modal-body" style={{ padding: "12px 16px", gap: 12, maxHeight: "74vh", overflowY: "auto" }}>
           {/* 浏览器端本机串口直连提示 */}
           {!inTauri && (
             <div
@@ -222,9 +234,7 @@ export function LanModal() {
                 <span style={{ fontSize: 12, fontWeight: 600, color: "var(--t1)" }}>
                   浏览器连本机串口（使用您当前电脑上的 COM 口）
                 </span>
-                <span className={hasWebSerial() ? "pill green" : "pill amber"}>
-                  {hasWebSerial() ? "Web Serial 已就绪" : "当前 HTTP 页面未解锁本机串口"}
-                </span>
+                <span className="pill green">协议库：实时跟随局域网主机（{activeProdName} · {protocols.length} 份协议）</span>
                 <span style={{ flex: 1 }} />
                 {hasWebSerial() ? (
                   <button className="btn btn-primary" onClick={() => void handleConnectLocalBrowserSerial()}>
@@ -238,23 +248,27 @@ export function LanModal() {
               </div>
               {isHttpInsecure ? (
                 <div style={{ fontSize: 11, color: "var(--t2)", lineHeight: 1.65 }}>
-                  Chrome / Edge 安全策略规定：非 localhost 的 <code style={{ fontFamily: "var(--mono)" }}>http://</code>{" "}
-                  页面不能调用本机串口。
-                  <br />• <b>方式 1（推荐，点右侧按钮）：</b>改用内置安全地址{" "}
-                  <code style={{ fontFamily: "var(--mono)" }}>{httpsOriginNow}</code>（首次打开点「高级 → 继续前往」即可选本机 COM 口）。
-                  <br />• <b>方式 2：</b>在 Chrome/Edge 地址栏打开{" "}
-                  <code style={{ fontFamily: "var(--mono)" }}>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code> 并填入{" "}
-                  <code style={{ fontFamily: "var(--mono)" }}>{httpOriginNow}</code>；或在当前电脑安装 SerialMind 桌面端后在下方拉取工作区。
+                  Chrome / Edge 规定非 localhost 的 <code style={{ fontFamily: "var(--mono)" }}>http://</code> 页面禁用本机串口。
+                  请点右上角切换到 <code style={{ fontFamily: "var(--mono)" }}>{httpsOriginNow}</code>（首次点浏览器「高级 → 继续前往」一次即可选本机 COM 口）；
+                  或将 <code style={{ fontFamily: "var(--mono)" }}>{httpOriginNow}</code> 填入{" "}
+                  <code style={{ fontFamily: "var(--mono)" }}>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>。
                 </div>
               ) : (
-                <div style={{ fontSize: 11, color: "var(--t2)" }}>
-                  点击顶栏「打开串口」即可直接弹出当前电脑的本地串口列表，数据仅在您本地浏览器与硬件间收发，不走服务端串口。
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", fontSize: 11, color: "var(--t2)" }}>
+                  <span>
+                    点击顶栏「打开串口」即可选择您电脑本地插的串口，协议解析直接沿用主机当前协议定义。
+                  </span>
+                  {hostHasPort && (
+                    <button className="btn sm" onClick={() => void handleConnectRemoteAttach()} title="仅当您需要远程旁路查看服务端电脑所插串口时使用">
+                      镜像主机串口 ({hostHasPort})
+                    </button>
+                  )}
                 </div>
               )}
             </div>
           )}
 
-          {/* 一、桌面端宿主共享服务 */}
+          {/* 一、桌面端宿主局域网服务 */}
           <div
             style={{
               background: "var(--bg-panel-2)",
@@ -266,21 +280,23 @@ export function LanModal() {
               gap: 8,
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <span style={{ fontSize: 12, fontWeight: 600, color: "var(--t1)" }}>
-                1. 开启本机局域网服务（共享网页端与协议用例库给同事）
+                1. 开启本机局域网服务（直接共享本机协议库：{activeProdName} · {protocols.length} 份协议）
               </span>
-              <span className={status?.httpRunning ? "pill green" : "pill"}>
-                {inTauri ? (status?.httpRunning ? "运行中" : "未开启") : "仅桌面端 (.exe) 可作宿主"}
+              <span className={status?.httpRunning ? "pill green" : "pill gray"}>
+                {inTauri ? (status?.httpRunning ? "运行中" : "未开启") : "当前为网页客户端"}
               </span>
               <span style={{ flex: 1 }} />
-              {inTauri && status?.httpRunning && (
-                <button
-                  className="btn"
-                  onClick={() => void syncWorkspaceToLan().then(() => setMsg({ ok: true, text: "已同步当前最新工作区到局域网缓存" }))}
-                >
-                  <span>同步工作区快照</span>
-                </button>
+              {inTauri && (
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, color: "var(--t2)", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={autoStart}
+                    onChange={(e) => handleToggleAutoStart(e.target.checked)}
+                  />
+                  <span>启动软件时自动开启</span>
+                </label>
               )}
               {inTauri && (
                 <button
@@ -328,12 +344,12 @@ export function LanModal() {
                   </label>
                 </div>
 
-                {status?.httpRunning && (
+                {status?.httpRunning ? (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 11 }}>
                     {status.httpsRunning && (
                       <>
                         <div style={{ color: "var(--t1)", fontWeight: 600 }}>
-                          ★ 推荐分享地址（同事浏览器打开后点「高级 → 继续前往」，即可直连他自己电脑的本地 COM 口）：
+                          ★ 发给同事的浏览器地址（打开后自动加载本机全部协议，并可选他们自己电脑的 COM 口调试）：
                         </div>
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                           {(status.ips.length ? status.ips : ["127.0.0.1"]).map((ip) => {
@@ -363,20 +379,24 @@ export function LanModal() {
                       </>
                     )}
                     <div style={{ color: "var(--t3)" }}>
-                      HTTP 备用地址（供桌面端拉取同步配置）：
-                      {(status.ips.length ? status.ips : ["127.0.0.1"]).map((ip) => `http://${ip}:${status.httpPort}`).join(" / ")}
+                      HTTP 地址：{(status.ips.length ? status.ips : ["127.0.0.1"]).map((ip) => `http://${ip}:${status.httpPort}`).join(" / ")}
+                      {" · "}本机修改任何协议后，所有已打开的局域网页面将在 2~3 秒内自动更新。
                     </div>
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 11, color: "var(--t3)" }}>
+                    开启后无需导入导出或手动同步，局域网内打开上述网址的浏览器均直接按本机当前协议解析与发包。
                   </div>
                 )}
               </>
             ) : (
               <div style={{ fontSize: 11, color: "var(--t2)" }}>
-                在任意一台电脑打开 SerialMind 桌面端 → 启动「局域网服务」后，团队其他电脑无需安装软件，用 Chrome/Edge 访问其 <code style={{ fontFamily: "var(--mono)" }}>https://IP:8443</code> 即可直接连接各自本地的串口硬件。
+                您当前通过浏览器访问局域网主机，所有产品与协议均实时取自主机，无需配置任何同步项。
               </div>
             )}
           </div>
 
-          {/* 二、局域网工作区同步 */}
+          {/* 二、直连局域网 TCP 串口服务器 */}
           <div
             style={{
               background: "var(--bg-panel-2)",
@@ -389,59 +409,7 @@ export function LanModal() {
             }}
           >
             <div style={{ fontSize: 12, fontWeight: 600, color: "var(--t1)" }}>
-              2. 与局域网主机同步协议与用例（连接您自己的本地串口进行测试）
-            </div>
-            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              <input
-                type="text"
-                value={remoteUrl}
-                onChange={(e) => setRemoteUrl(e.target.value)}
-                placeholder="http://192.168.1.50:8088"
-                style={{
-                  flex: 1,
-                  minWidth: 200,
-                  height: 28,
-                  padding: "0 8px",
-                  borderRadius: 5,
-                  border: "1px solid var(--line-2)",
-                  fontFamily: "var(--mono)",
-                  fontSize: 11,
-                }}
-              />
-              <button className="btn" disabled={busy} onClick={() => void handleProbeRemote()}>
-                测试连通性
-              </button>
-              <button className="btn" disabled={busy} onClick={() => void handleConnectRemoteAttach()} title="特殊场景：需要远程看服务端电脑所插串口时使用">
-                镜像主机串口
-              </button>
-            </div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <button className="btn btn-primary" disabled={busy} onClick={() => void handlePull("merge")}>
-                从主机拉取配置（合并新增）
-              </button>
-              <button className="btn" disabled={busy} onClick={() => void handlePull("replace")}>
-                从主机拉取配置（覆盖本地）
-              </button>
-              <button className="btn" disabled={busy} onClick={() => void handlePush()}>
-                将本地配置推送到主机
-              </button>
-            </div>
-          </div>
-
-          {/* 三、直连局域网 TCP 串口服务器 */}
-          <div
-            style={{
-              background: "var(--bg-panel-2)",
-              border: "1px solid var(--line-2)",
-              borderRadius: 8,
-              padding: "10px 12px",
-              display: "flex",
-              flexDirection: "column",
-              gap: 8,
-            }}
-          >
-            <div style={{ fontSize: 12, fontWeight: 600, color: "var(--t1)" }}>
-              3. 直连局域网 TCP 串口服务器 / 透传模块（tcp://IP:端口）
+              2. 直连局域网 TCP 串口服务器 / 透传模块（tcp://IP:端口）
             </div>
             <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
               <input

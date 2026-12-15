@@ -450,7 +450,34 @@ export function Sidebar() {
   const [ctx, setCtx] = useState<Ctx>(null);
   const [dragItem, setDragItem] = useState<{ kind: string; id: string } | null>(null);
   const [overId, setOverId] = useState<string | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    if (typeof localStorage === "undefined") return 276;
+    const n = Number(localStorage.getItem("serialmind.sidebarWidth"));
+    return Number.isFinite(n) && n >= 190 && n <= 460 ? n : 276;
+  });
   const moveNode = useStore((s) => s.moveNode);
+
+  const startResizeSidebar = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    let latest = startW;
+    const onMove = (ev: MouseEvent) => {
+      latest = Math.max(190, Math.min(460, startW + (ev.clientX - startX)));
+      setSidebarWidth(latest);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      try {
+        localStorage.setItem("serialmind.sidebarWidth", String(Math.round(latest)));
+      } catch {
+        /* noop */
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   /** 树节点拖拽：同类型之间可换位置 */
   const dnd = (kind: "subProduct" | "role" | "case" | "protocol", id: string) => ({
@@ -518,7 +545,12 @@ export function Sidebar() {
   );
 
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" style={{ width: sidebarWidth }}>
+      <div
+        className="sidebar-resizer"
+        title="左右拖拽调整左侧栏宽度"
+        onMouseDown={startResizeSidebar}
+      />
       <div className="sidebar-head">
         <span className="sidebar-title">串口自动化工作空间</span>
         <button
@@ -664,17 +696,22 @@ export function Sidebar() {
               <div
                 key={pr.id}
                 className={`tree-item indent-1${pr.id === activeProtocolId && activeView === "protocol" ? " active" : ""}${dropCls(pr.id)}`}
+                title={`${pr.name} (${pr.version}) · 双击可重命名`}
                 {...dnd("protocol", pr.id)}
                 onClick={() => {
                   setActiveProtocol(pr.id);
                   setView("protocol");
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  void import("../lib/actions").then((m) => m.renameProtocol(pr.id, pr.name));
                 }}
                 onContextMenu={(e) =>
                   openCtx(e, [
                     { label: "在终端发送", onClick: () => { setActiveProtocol(pr.id); void useStore.getState().sendProtocol(pr.id); } },
                     ...dirMenu,
                     { label: "重命名协议", onClick: () => void import("../lib/actions").then((m) => m.renameProtocol(pr.id, pr.name)) },
-                    { label: "复制协议", onClick: () => { setActiveProtocol(pr.id); useStore.getState().duplicateProtocol(); } },
+                    { label: "复制协议", onClick: () => useStore.getState().duplicateProtocol(pr.id) },
                     { label: "上移", onClick: () => shift("protocol", pr.id, -1) },
                     { label: "下移", onClick: () => shift("protocol", pr.id, 1) },
                     { label: "删除协议", danger: true, onClick: () => void import("../lib/actions").then((m) => m.deleteProtocol(pr.id, pr.name)) },
@@ -697,7 +734,7 @@ export function Sidebar() {
                   </span>
                 )}
                 <span className="label">{pr.name}</span>
-                <span className="tag-mini">{pr.messages[0]?.fields.length ?? 0} 字段</span>
+                <span className="tag-mini">{pr.messages[0]?.fields.length ?? 0} 段</span>
                 <span className="spacer" />
                 {pr.direction !== "rx" && (
                   <button
@@ -712,11 +749,22 @@ export function Sidebar() {
                     <Icon cp={IC.arrowLeft} size={11} color="var(--green)" />
                   </button>
                 )}
+                <button
+                  className="tree-add"
+                  title="快速复制一份协议（保留字段和校验）"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    useStore.getState().duplicateProtocol(pr.id);
+                    setView("protocol");
+                  }}
+                >
+                  <Icon cp={IC.split} size={10} color="var(--t3)" />
+                </button>
                 {actionBtn([
                   { label: "在终端发送", onClick: () => { setActiveProtocol(pr.id); void useStore.getState().sendProtocol(pr.id); } },
                   ...dirMenu,
                   { label: "重命名协议", onClick: () => void import("../lib/actions").then((m) => m.renameProtocol(pr.id, pr.name)) },
-                  { label: "复制协议", onClick: () => { setActiveProtocol(pr.id); useStore.getState().duplicateProtocol(); } },
+                  { label: "复制协议", onClick: () => useStore.getState().duplicateProtocol(pr.id) },
                   { label: "上移", onClick: () => shift("protocol", pr.id, -1) },
                   { label: "下移", onClick: () => shift("protocol", pr.id, 1) },
                   { label: "删除协议", danger: true, onClick: () => void import("../lib/actions").then((m) => m.deleteProtocol(pr.id, pr.name)) },

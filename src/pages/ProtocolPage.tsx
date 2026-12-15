@@ -501,6 +501,23 @@ export function ProtocolPage() {
     setSelectedId(f.id);
   };
 
+  const insertFieldAfter = (afterId: string) => {
+    const idx = fields.findIndex((x) => x.id === afterId);
+    const f: PdlField = {
+      id: `f${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      name: `field${fields.length + 1}`,
+      type: "uint",
+      size: 1,
+      offset: 0,
+      value: 0,
+      valueFormat: "hex",
+    };
+    const next = fields.slice();
+    next.splice(idx >= 0 ? idx + 1 : next.length, 0, f);
+    patchFields(recalc(next));
+    setSelectedId(f.id);
+  };
+
   const removeField = (id: string) => patchFields(recalc(fields.filter((f) => f.id !== id)));
 
   const moveFieldTo = (fromId: string, toId: string) => {
@@ -1268,6 +1285,16 @@ export function ProtocolPage() {
                     }}
                   >
                     <Icon cp={IC.settings} size={10} color="var(--t3)" />
+                  </button>
+                  <button
+                    className="mv-btn"
+                    title="在此行下方插入字段"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      insertFieldAfter(f.id);
+                    }}
+                  >
+                    <Icon cp={IC.plus} size={10} color="var(--accent)" />
                   </button>
                   <button
                     className="mv-btn"

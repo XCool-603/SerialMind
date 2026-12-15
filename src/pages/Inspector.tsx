@@ -2,6 +2,13 @@ import { useMemo, useState } from "react";
 import { useStore } from "../engine/store";
 import { Icon, IC } from "../components/Icon";
 import { toHex } from "../engine/bytes";
+import {
+  describeAutoReply,
+  parseAutoReply,
+  serializeAutoReply,
+  type AutoReplyMatchKind,
+  type AutoReplySendKind,
+} from "../engine/autoreply";
 
 /** 真实曲线：数据来自「当前帧解出的某个数值字段」在最近帧里的序列 */
 function CurveChart({ values, label }: { values: number[]; label: string }) {
@@ -52,9 +59,20 @@ export function Inspector() {
     protocols,
     activeProtocolId,
     updateProtocol,
+    rules,
+    createRule,
+    toggleRule,
+    deleteRule,
   } = useStore();
   const [curveField, setCurveField] = useState("");
   const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [matchKind, setMatchKind] = useState<AutoReplyMatchKind>("cmd");
+  const [matchVal, setMatchVal] = useState("A1");
+  const [sendKind, setSendKind] = useState<AutoReplySendKind>("proto");
+  const [sendProtoVal, setSendProtoVal] = useState("");
+  const [sendHexVal, setSendHexVal] = useState("AA 55 06 00");
+  const [delayMs, setDelayMs] = useState(10);
+  const [autoCrc, setAutoCrc] = useState(false);
 
   const frame = useMemo(
     () => frames.find((f) => f.id === selectedFrameId) ?? frames[frames.length - 1],
@@ -87,11 +105,38 @@ export function Inspector() {
       .filter((v): v is number => v !== null);
   }, [frames, activeCurve]);
 
+  const activeRulesCount = rules.filter((r) => r.enabled && parseAutoReply(r)).length;
   const TABS = [
     { key: "fields" as const, label: "字段树" },
     { key: "curve" as const, label: "曲线" },
-
+    { key: "rules" as const, label: activeRulesCount > 0 ? `自动应答 (${activeRulesCount})` : "自动应答" },
   ];
+
+  const protoOptions = useMemo(
+    () =>
+      protocols.flatMap((p) =>
+        p.messages.map((m) => ({
+          val: `${p.id}::${m.id}`,
+          label: p.messages.length > 1 ? `${p.name} · ${m.name}` : p.name,
+        })),
+      ),
+    [protocols],
+  );
+
+  const resolvedSendProto = sendProtoVal && protoOptions.some((x) => x.val === sendProtoVal)
+    ? sendProtoVal
+    : protoOptions[0]?.val ?? "";
+
+  const handleAddRule = () => {
+    const mv = matchKind === "proto" ? (matchVal || protocols[0]?.id || "") : matchVal.trim();
+    if (!mv) return;
+    const sv = sendKind === "proto" ? resolvedSendProto : sendHexVal.trim();
+    if (!sv) return;
+    const spec = { matchKind, matchValue: mv, sendKind, sendValue: sv, delayMs, autoCrc };
+    const { trigger, action } = serializeAutoReply(spec);
+    const { whenText, thenText } = describeAutoReply(spec, protocols);
+    createRule(`${whenText} → ${thenText}`, trigger, action);
+  };
 
   return (
     <aside className="inspector">
@@ -241,6 +286,202 @@ export function Inspector() {
               </div>
             ) : (
               <CurveChart values={series} label={activeCurve} />
+            )}
+          </div>
+        </div>
+      )}
+
+      {inspectorTab === "rules" && (
+        <div className="inspector-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="insp-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="insp-card-head">
+              <Icon cp={IC.reply} size={11} color="var(--accent)" />
+              <span className="insp-card-title">新建 RX 自动应答规则</span>
+              <span className="spacer" />
+              {frame && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  style={{ fontSize: 10 }}
+                  title="把当前选中帧的 CMD 或前 3 字节填入匹配条件"
+                  onClick={() => {
+                    if (frame.cmdHex) {
+                      setMatchKind("cmd");
+                      setMatchVal(frame.cmdHex);
+                    } else {
+                      setMatchKind("hex");
+                      setMatchVal(toHex(frame.bytes.slice(0, 4)));
+                    }
+                  }}
+                >
+                  取当前帧
+                </button>
+              )}
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 11 }}>
+              <div className="row gap-6" style={{ alignItems: "center" }}>
+                <span style={{ color: "var(--t3)", width: 42, flexShrink: 0 }}>收到</span>
+                <select
+                  className="cell-select"
+                  style={{ width: 92, height: 24, fontSize: 11 }}
+                  value={matchKind}
+                  onChange={(e) => {
+                    const k = e.target.value as AutoReplyMatchKind;
+                    setMatchKind(k);
+                    if (k === "proto" && !protocols.some((p) => p.id === matchVal)) {
+                      setMatchVal(protocols[0]?.id ?? "");
+                    }
+                  }}
+                >
+                  <option value="cmd">CMD 字节</option>
+                  <option value="proto">匹配协议</option>
+                  <option value="hex">HEX 前缀</option>
+                </select>
+                {matchKind === "proto" ? (
+                  <select
+                    className="cell-select"
+                    style={{ flex: 1, minWidth: 0, height: 24, fontSize: 11 }}
+                    value={protocols.some((p) => p.id === matchVal) ? matchVal : protocols[0]?.id ?? ""}
+                    onChange={(e) => setMatchVal(e.target.value)}
+                  >
+                    {protocols.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    className="proto-input"
+                    style={{ flex: 1, minWidth: 0, height: 24, fontSize: 11, fontFamily: "var(--mono)" }}
+                    value={matchVal}
+                    onChange={(e) => setMatchVal(e.target.value)}
+                    placeholder={matchKind === "cmd" ? "如 A1 / 52" : "如 DB 24 0A"}
+                  />
+                )}
+              </div>
+
+              <div className="row gap-6" style={{ alignItems: "center" }}>
+                <span style={{ color: "var(--t3)", width: 42, flexShrink: 0 }}>自动回</span>
+                <select
+                  className="cell-select"
+                  style={{ width: 92, height: 24, fontSize: 11 }}
+                  value={sendKind}
+                  onChange={(e) => setSendKind(e.target.value as AutoReplySendKind)}
+                >
+                  <option value="proto">协议组包</option>
+                  <option value="hex">固定 HEX</option>
+                </select>
+                {sendKind === "proto" ? (
+                  <select
+                    className="cell-select"
+                    style={{ flex: 1, minWidth: 0, height: 24, fontSize: 11 }}
+                    value={resolvedSendProto}
+                    onChange={(e) => setSendProtoVal(e.target.value)}
+                  >
+                    {protoOptions.length === 0 && <option value="">暂无协议</option>}
+                    {protoOptions.map((o) => (
+                      <option key={o.val} value={o.val}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    className="proto-input"
+                    style={{ flex: 1, minWidth: 0, height: 24, fontSize: 11, fontFamily: "var(--mono)" }}
+                    value={sendHexVal}
+                    onChange={(e) => setSendHexVal(e.target.value)}
+                    placeholder="如 DB 24 0A F5 A1 01 00 00 00"
+                  />
+                )}
+              </div>
+
+              <div className="row gap-8" style={{ alignItems: "center" }}>
+                <span style={{ color: "var(--t3)", width: 42, flexShrink: 0 }}>延时</span>
+                <input
+                  type="number"
+                  className="proto-input"
+                  style={{ width: 64, height: 24, fontSize: 11 }}
+                  value={delayMs}
+                  min={0}
+                  max={10000}
+                  onChange={(e) => setDelayMs(Math.max(0, Number(e.target.value) || 0))}
+                />
+                <span style={{ color: "var(--t3)", fontSize: 10 }}>ms</span>
+                {sendKind === "hex" && (
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10, color: "var(--t2)", cursor: "pointer" }}>
+                    <input type="checkbox" checked={autoCrc} onChange={(e) => setAutoCrc(e.target.checked)} />
+                    补校验
+                  </label>
+                )}
+                <span className="spacer" />
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ height: 24, fontSize: 11, padding: "0 10px" }}
+                  disabled={sendKind === "proto" && !resolvedSendProto}
+                  onClick={handleAddRule}
+                >
+                  + 添加规则
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="insp-card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div className="insp-card-head">
+              <Icon cp={IC.protocol} size={11} color="var(--t3)" />
+              <span className="insp-card-title">已配置应答 ({rules.filter((r) => parseAutoReply(r)).length})</span>
+            </div>
+            {rules.filter((r) => parseAutoReply(r)).length === 0 ? (
+              <div className="ai-empty" style={{ padding: "18px 8px" }}>
+                暂无自动应答规则 —— 开启串口收到匹配帧时自动回包（模拟设备应答非常方便）
+              </div>
+            ) : (
+              rules.map((r) => {
+                const spec = parseAutoReply(r);
+                if (!spec) return null;
+                const { whenText, thenText } = describeAutoReply(spec, protocols);
+                return (
+                  <div
+                    key={r.id}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      padding: "6px 8px",
+                      borderRadius: 6,
+                      background: r.enabled ? "var(--bg-blue)" : "var(--bg-panel-2)",
+                      border: `1px solid ${r.enabled ? "#bfdbfe" : "var(--line-3)"}`,
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={r.enabled}
+                      onChange={() => toggleRule(r.id)}
+                      title="启用 / 暂停该条自动应答"
+                    />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontSize: 11, fontWeight: 600, color: "var(--t1)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={`${whenText} → ${thenText}`}>
+                        {whenText} → {thenText}
+                      </div>
+                      <div style={{ fontSize: 10, color: "var(--t3)" }}>
+                        已触发 {r.hits} 次{r.lastRun && r.lastRun !== "—" ? ` · 最近 ${r.lastRun}` : ""}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="mv-btn"
+                      title="删除规则"
+                      onClick={() => deleteRule(r.id)}
+                    >
+                      <Icon cp={IC.trash} size={11} color="var(--red)" />
+                    </button>
+                  </div>
+                );
+              })
             )}
           </div>
         </div>

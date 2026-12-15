@@ -394,13 +394,27 @@
 
 /* ===== 左侧产品树 ===== */
 .sidebar {
-  width: 232px;
+  width: 276px;
   flex: none;
+  position: relative;
   background: var(--bg-app);
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--line-3);
   min-height: 0;
+}
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 25;
+}
+.sidebar-resizer:hover,
+.sidebar-resizer:active {
+  background: rgba(59, 130, 246, 0.25);
 }
 .sidebar-head {
   height: 38px;
@@ -602,12 +616,18 @@
   background: transparent;
   border: none;
   cursor: pointer;
-  opacity: 0;
+  opacity: 0.72;
   flex: none;
 }
-.tree-group:hover .tree-add,
-.tree-item:hover .tree-add {
+.tree-item .tree-add {
+  display: none;
   opacity: 1;
+}
+.tree-group:hover .tree-add {
+  opacity: 1;
+}
+.tree-item:hover .tree-add {
+  display: flex;
 }
 .tree-add:hover {
   background: var(--bg-panel-4);

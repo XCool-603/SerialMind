@@ -189,11 +189,30 @@ function FrameDetailCard({
   );
 }
 
-function getMessageBytes(p: PdlProtocol, msg: PdlMessage): number[] {
+function getMessageBytes(p: PdlProtocol, msg: PdlMessage, overrides?: Record<string, number | string>): number[] {
   try {
     const values: Record<string, number | string> = {};
     for (const f of msg.fields) {
       if (f.value !== undefined) values[f.name] = f.value;
+    }
+    if (overrides) {
+      for (const [k, raw] of Object.entries(overrides)) {
+        if (raw === "" || raw === undefined) continue;
+        if (typeof raw === "number") {
+          values[k] = raw;
+        } else {
+          const s = raw.trim();
+          const fDef = msg.fields.find((x) => x.name === k);
+          if (/^0x[0-9a-f]+$/i.test(s)) {
+            values[k] = parseInt(s, 16);
+          } else if (fDef?.valueFormat === "hex" && /^[0-9a-f]+$/i.test(s) && /[a-f]/i.test(s)) {
+            values[k] = parseInt(s, 16);
+          } else {
+            const n = Number(s);
+            values[k] = Number.isFinite(n) ? n : s;
+          }
+        }
+      }
     }
     return encodeMessage(p, msg, values);
   } catch {
@@ -311,7 +330,30 @@ export function TerminalPage() {
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const [frameQuery, setFrameQuery] = useState("");
   const [cmdFilter, setCmdFilter] = useState<string>("all");
+  const [mutedCmds, setMutedCmds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("serialmind.mutedCmds");
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  });
+  const toggleMuteCmd = (hex: string) => {
+    setMutedCmds((prev) => {
+      const next = prev.includes(hex) ? prev.filter((x) => x !== hex) : [...prev, hex];
+      try {
+        localStorage.setItem("serialmind.mutedCmds", JSON.stringify(next));
+      } catch {
+        /* noop */
+      }
+      return next;
+    });
+    if (cmdFilter === hex) setCmdFilter("all");
+  };
   const [quickCmdFilter, setQuickCmdFilter] = useState<string>("all");
+  const [quickOverrides, setQuickOverrides] = useState<Record<string, Record<string, number | string>>>({});
+  const [expandedQuickParamKey, setExpandedQuickParamKey] = useState<string>("");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [histCursor, setHistCursor] = useState(-1);
   const [sendFocused, setSendFocused] = useState(false);
@@ -402,14 +444,14 @@ export function TerminalPage() {
         const nextIdx = (prev + 1) % activeList.length;
         const target = activeList[nextIdx];
         if (target) {
-          const bytes = getMessageBytes(target.proto, target.msg);
+          const bytes = getMessageBytes(target.proto, target.msg, quickOverrides[target.key]);
           if (bytes.length) void sendBytes(bytes, "period");
         }
         return nextIdx;
       });
     }, Math.max(50, loopIntervalMs));
     return () => clearInterval(timer);
-  }, [loopingProto, loopIntervalMs, allProtoMsgs, selectedMsgKeys, sendBytes]);
+  }, [loopingProto, loopIntervalMs, allProtoMsgs, selectedMsgKeys, sendBytes, quickOverrides]);
 
   const streamEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -468,6 +510,7 @@ export function TerminalPage() {
       const cmd = getFrameCmd(f);
       if (cmdFilter === "__none__" && cmd) return false;
       if (cmdFilter !== "all" && cmdFilter !== "__none__" && cmd?.hex !== cmdFilter) return false;
+      if (cmdFilter === "all" && cmd && mutedCmds.includes(cmd.hex)) return false;
       if (!q) return true;
       const hex = toHex(f.bytes).toLowerCase();
       const ascii = bytesToString(f.bytes).toLowerCase();
@@ -476,7 +519,29 @@ export function TerminalPage() {
       const sum = summarizeFrame(f).meaning.toLowerCase();
       return hex.includes(q) || ascii.includes(q) || pName.includes(q) || cmdStr.includes(q) || sum.includes(q) || (!f.crcOk && q.includes("错"));
     });
-  }, [dirFrames, cmdFilter, frameQuery]);
+  }, [dirFrames, cmdFilter, mutedCmds, frameQuery]);
+
+  /** 按 CMD 固定看板：每个 CMD / 未分类报文保留最新一帧，不随心跳刷屏丢失 */
+  const kanbanCards = useMemo(() => {
+    const q = frameQuery.trim().toLowerCase();
+    const map = new Map<string, { key: string; frame: Frame; count: number; cmd: { hex: string; label: string } | null }>();
+    for (const f of dirFrames) {
+      const cmd = getFrameCmd(f);
+      if (cmdFilter === "__none__" && cmd) continue;
+      if (cmdFilter !== "all" && cmdFilter !== "__none__" && cmd?.hex !== cmdFilter) continue;
+      if (cmdFilter === "all" && cmd && mutedCmds.includes(cmd.hex)) continue;
+      if (q) {
+        const hex = toHex(f.bytes).toLowerCase();
+        const pName = `${f.protocolName ?? ""} ${f.messageName ?? ""}`.toLowerCase();
+        const cmdStr = cmd ? `0x${cmd.hex} ${cmd.hex} ${cmd.label}`.toLowerCase() : "";
+        if (!hex.includes(q) && !pName.includes(q) && !cmdStr.includes(q)) continue;
+      }
+      const cardKey = cmd ? `${f.dir}:CMD:${cmd.hex}` : `${f.dir}:RAW:${f.protocolId || "unmatched"}`;
+      const prev = map.get(cardKey);
+      map.set(cardKey, { key: cardKey, frame: f, count: (prev?.count ?? 0) + 1, cmd });
+    }
+    return Array.from(map.values());
+  }, [dirFrames, cmdFilter, mutedCmds, frameQuery]);
 
   const rxFrameCount = useMemo(() => frames.filter((f) => f.dir === "rx").length, [frames]);
   const txFrameCount = useMemo(() => frames.filter((f) => f.dir === "tx").length, [frames]);
@@ -786,7 +851,7 @@ export function TerminalPage() {
 
         <span className="spacer" />
 
-        {/* 视图模式：控制台流式 vs 报文表格 */}
+        {/* 视图模式：控制台流式 / CMD 看板 / 报文表格 */}
         <div style={{ display: "flex", gap: 2, background: "var(--bg-panel-2)", padding: 2, borderRadius: 6 }}>
           <button
             className={termViewMode === "stream" ? "chip active" : "chip"}
@@ -796,6 +861,15 @@ export function TerminalPage() {
           >
             <Icon cp={IC.terminal} size={11} color={termViewMode === "stream" ? "var(--accent)" : "var(--t3)"} />
             控制台
+          </button>
+          <button
+            className={termViewMode === "kanban" ? "chip active" : "chip"}
+            style={{ height: 22, fontSize: 11 }}
+            onClick={() => setTermViewMode("kanban")}
+            title="按 CMD 固定最新状态卡片，心跳刷屏也不冲掉其他指令最新值"
+          >
+            <Icon cp={IC.report} size={11} color={termViewMode === "kanban" ? "var(--accent)" : "var(--t3)"} />
+            CMD 看板
           </button>
           <button
             className={termViewMode === "table" ? "chip active" : "chip"}
@@ -877,19 +951,58 @@ export function TerminalPage() {
             <span>全部命令</span>
             <span className="cnt">({dirFrames.length})</span>
           </button>
-          {cmdOptions.map((c) => (
+          {cmdOptions.map((c) => {
+            const isMuted = mutedCmds.includes(c.hex);
+            return (
+              <span
+                key={c.hex}
+                className={`cmd-chip${cmdFilter === c.hex ? " active" : ""}${isMuted ? " muted" : ""}`}
+                style={{ cursor: "pointer", paddingRight: 4 }}
+                title={
+                  isMuted
+                    ? `0x${c.hex} 已屏蔽刷屏（左键单独查看，点右侧恢复显示）`
+                    : `左键只看 CMD 0x${c.hex}${c.label ? ` (${c.label})` : ""} · 点右侧 ⊘ 可屏蔽心跳等刷屏帧`
+                }
+                onClick={() => setCmdFilter((cur) => (cur === c.hex ? "all" : c.hex))}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  toggleMuteCmd(c.hex);
+                }}
+              >
+                <span>0x{c.hex}</span>
+                {c.label && <span className="lbl">{c.label}</span>}
+                <span className="cnt">({c.count})</span>
+                <button
+                  type="button"
+                  className="cmd-mute-btn"
+                  title={isMuted ? `恢复显示 0x${c.hex}` : `屏蔽 0x${c.hex} 不在列表刷屏`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleMuteCmd(c.hex);
+                  }}
+                >
+                  {isMuted ? "↺" : "⊘"}
+                </button>
+              </span>
+            );
+          })}
+          {mutedCmds.length > 0 && (
             <button
-              key={c.hex}
               type="button"
-              className={cmdFilter === c.hex ? "cmd-chip active" : "cmd-chip"}
-              title={`只看 CMD 0x${c.hex}${c.label ? ` (${c.label})` : ""}`}
-              onClick={() => setCmdFilter((cur) => (cur === c.hex ? "all" : c.hex))}
+              className="link-btn"
+              style={{ fontSize: 10, color: "var(--t3)" }}
+              onClick={() => {
+                setMutedCmds([]);
+                try {
+                  localStorage.removeItem("serialmind.mutedCmds");
+                } catch {
+                  /* noop */
+                }
+              }}
             >
-              <span>0x{c.hex}</span>
-              {c.label && <span className="lbl">{c.label}</span>}
-              <span className="cnt">({c.count})</span>
+              恢复全部屏蔽({mutedCmds.length})
             </button>
-          ))}
+          )}
           {noCmdCount > 0 && (
             <button
               type="button"
@@ -978,6 +1091,90 @@ export function TerminalPage() {
             );
           })}
           <div ref={streamEndRef} />
+        </div>
+      ) : termViewMode === "kanban" ? (
+        <div className="kanban-board">
+          {kanbanCards.length === 0 ? (
+            <div style={{ gridColumn: "1 / -1", color: "var(--t4)", textAlign: "center", marginTop: 40 }}>
+              {link.connected ? "CMD 看板就绪，收到或发送任意命令后将在此固定显示最新值…" : "串口未连接 —— 打开串口后每个 CMD 将各自固定卡片实时刷新"}
+            </div>
+          ) : (
+            kanbanCards.map(({ key, frame: f, count, cmd }) => {
+              const p = protoById(f.protocolId);
+              const { title } = summarizeFrame(f, p);
+              const payloadFields = (f.fields ?? []).filter(
+                (d) =>
+                  d.field.type !== "crc" &&
+                  !isCmdField(d.field) &&
+                  !d.field.hex &&
+                  !d.field.auto &&
+                  !d.field.valueExpr &&
+                  !/^(head|header|headinv|len|leninv|lencomp|帧头|头反码|长度|长度反码)$/i.test(d.field.name),
+              );
+              const showFields = payloadFields.length > 0 ? payloadFields : (f.fields ?? []).filter((d) => d.field.type !== "crc");
+              return (
+                <div
+                  key={key}
+                  className={`kanban-card${f.id === selectedFrameId ? " selected" : ""}${!f.crcOk && f.matched !== false ? " error" : ""}`}
+                  onClick={() => selectFrame(f.id)}
+                >
+                  <div className="row gap-6" style={{ alignItems: "center" }}>
+                    <span className={`pill ${f.dir === "rx" ? "green" : "blue"}`} style={{ fontSize: 10 }}>
+                      {f.dir === "rx" ? "收 RX" : "发 TX"}
+                    </span>
+                    {cmd && (
+                      <span className="cmd-chip" style={{ height: 18, fontSize: 10, padding: "0 6px" }}>
+                        0x{cmd.hex}
+                      </span>
+                    )}
+                    <span style={{ fontWeight: 600, fontSize: 12, color: "var(--t1)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>
+                      {f.protocolId === "raw" ? "原始透传" : title}
+                    </span>
+                    <span className="tag-mini">{count} 帧</span>
+                  </div>
+
+                  {showFields.length > 0 ? (
+                    <div className="kanban-fields">
+                      {showFields.map((d, idx) => (
+                        <div className="kanban-kv" key={`${d.field.id}-${idx}`}>
+                          <span className="k" title={d.field.desc || d.field.name}>{d.field.name}</span>
+                          <span className="v" title={d.display}>{d.display}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 11, color: "var(--t3)" }}>
+                      {f.banner || `${f.bytes.length} 字节原始帧`}
+                    </div>
+                  )}
+
+                  <div className="row gap-6" style={{ alignItems: "center", borderTop: "1px solid var(--line-3)", paddingTop: 6, fontSize: 10, color: "var(--t3)" }}>
+                    <span style={{ fontFamily: "var(--mono)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }} title={toHex(f.bytes)}>
+                      {toHex(f.bytes)}
+                    </span>
+                    <span>{f.time}</span>
+                    {f.matched !== false && (
+                      <span style={{ color: f.crcOk ? "var(--green)" : "var(--red)", fontWeight: 600 }}>
+                        {f.crcOk ? "CRC✓" : "CRC✗"}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="btn sm"
+                      style={{ height: 18, fontSize: 9, padding: "0 5px" }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSendMode("hex");
+                        setSendInput(toHex(f.bytes));
+                      }}
+                    >
+                      填入
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
         </div>
       ) : (
         <>
@@ -1201,74 +1398,159 @@ export function TerminalPage() {
                 </div>
               ) : (
                 allProtoMsgs.map(({ key, proto: p, msg: m, cmdHex }, idx) => {
-                  const bytes = getMessageBytes(p, m);
+                  const overrides = quickOverrides[key];
+                  const bytes = getMessageBytes(p, m, overrides);
                   const hexStr = toHex(bytes);
                   const isSelected = selectedMsgKeys.includes(key);
                   const isCurrentLooping = loopingProto && currentLoopProtoIdx === idx;
+                  const editableFields = m.fields.filter(
+                    (f) =>
+                      !f.hex &&
+                      !f.auto &&
+                      !f.valueExpr &&
+                      f.type !== "crc" &&
+                      !isCmdField(f) &&
+                      !/^(head|header|headinv|len|leninv|lencomp|帧头|头反码|长度|长度反码)$/i.test(f.name),
+                  );
+                  const paramOpen = expandedQuickParamKey === key;
 
                   return (
-                    <div
-                      key={key}
-                      className={`quick-row${isCurrentLooping ? " active-loop" : ""}`}
-                      style={{ display: "flex", alignItems: "center", gap: 8, padding: "4px 8px" }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={isSelected}
-                        onChange={(e) => {
-                          if (e.target.checked) setSelectedMsgKeys([...selectedMsgKeys, key]);
-                          else setSelectedMsgKeys(selectedMsgKeys.filter((k) => k !== key));
-                        }}
-                      />
-                      {cmdHex && (
-                        <span className="cmd-chip" style={{ height: 17, fontSize: 10, padding: "0 5px" }}>
-                          0x{cmdHex}
+                    <div key={key} style={{ display: "flex", flexDirection: "column" }}>
+                      <div
+                        className={`quick-row${isCurrentLooping ? " active-loop" : ""}`}
+                        style={{ display: "flex", alignItems: "center", gap: 8, padding: "4px 8px" }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={(e) => {
+                            if (e.target.checked) setSelectedMsgKeys([...selectedMsgKeys, key]);
+                            else setSelectedMsgKeys(selectedMsgKeys.filter((k) => k !== key));
+                          }}
+                        />
+                        {cmdHex && (
+                          <span className="cmd-chip" style={{ height: 17, fontSize: 10, padding: "0 5px" }}>
+                            0x{cmdHex}
+                          </span>
+                        )}
+                        <span style={{ fontWeight: 600, color: "var(--t1)", width: 150, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11 }} title={`${p.name} · ${m.name}`}>
+                          {p.name} · {m.name}
                         </span>
+                        <span className="tag-mini" style={{ fontSize: 9, color: "var(--t3)", width: 64 }}>
+                          {m.fields.length} 字段
+                        </span>
+                        <span
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            fontFamily: "var(--font-mono, monospace)",
+                            fontSize: 10,
+                            color: "var(--accent)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            background: "var(--bg-blue)",
+                            border: "1px solid #bfdbfe",
+                            padding: "2px 6px",
+                            borderRadius: 3,
+                          }}
+                          title={hexStr}
+                        >
+                          {hexStr || "—"}
+                        </span>
+                        {editableFields.length > 0 && (
+                          <button
+                            type="button"
+                            className={paramOpen ? "chip active" : "btn sm"}
+                            style={{ height: 22, padding: "0 6px", fontSize: 10, flex: "none" }}
+                            title="不切换页面，直接在这里临时修改发送参数"
+                            onClick={() => setExpandedQuickParamKey((cur) => (cur === key ? "" : key))}
+                          >
+                            调参({editableFields.length})
+                          </button>
+                        )}
+                        <button
+                          className="quick-send-btn"
+                          style={{ height: 22, padding: "0 10px", fontSize: 10, flex: "none" }}
+                          onClick={() => {
+                            if (bytes.length) void sendBytes(bytes, "manual");
+                          }}
+                        >
+                          ▶ 发送
+                        </button>
+                        <button
+                          className="btn sm"
+                          style={{ height: 22, padding: "0 6px", fontSize: 10, flex: "none" }}
+                          onClick={() => {
+                            setSendMode("hex");
+                            setSendInput(hexStr);
+                          }}
+                        >
+                          填入
+                        </button>
+                      </div>
+                      {paramOpen && editableFields.length > 0 && (
+                        <div className="quick-param-tray">
+                          {editableFields.map((f) => {
+                            const curVal = overrides?.[f.name] ?? f.value ?? 0;
+                            const enumEntries = f.enumMap
+                              ? Object.entries(f.enumMap)
+                                  .map(([k, lbl]) => [Number(k), lbl] as const)
+                                  .filter(([k]) => Number.isFinite(k))
+                              : [];
+                            return (
+                              <label key={f.id} className="quick-param-chip" title={f.desc || f.name}>
+                                <span style={{ fontWeight: 600 }}>{f.name}:</span>
+                                {enumEntries.length > 0 ? (
+                                  <select
+                                    value={String(Number(curVal) || 0)}
+                                    onChange={(e) =>
+                                      setQuickOverrides((prev) => ({
+                                        ...prev,
+                                        [key]: { ...(prev[key] ?? {}), [f.name]: Number(e.target.value) },
+                                      }))
+                                    }
+                                  >
+                                    {enumEntries.map(([k, lbl]) => (
+                                      <option key={k} value={String(k)}>
+                                        0x{k.toString(16).toUpperCase().padStart(2, "0")} {lbl}
+                                      </option>
+                                    ))}
+                                  </select>
+                                ) : (
+                                  <input
+                                    style={{ width: 64 }}
+                                    value={String(curVal)}
+                                    placeholder={String(f.value ?? 0)}
+                                    onChange={(e) =>
+                                      setQuickOverrides((prev) => ({
+                                        ...prev,
+                                        [key]: { ...(prev[key] ?? {}), [f.name]: e.target.value },
+                                      }))
+                                    }
+                                  />
+                                )}
+                              </label>
+                            );
+                          })}
+                          {overrides && (
+                            <button
+                              type="button"
+                              className="link-btn"
+                              style={{ fontSize: 10, color: "var(--t3)" }}
+                              onClick={() =>
+                                setQuickOverrides((prev) => {
+                                  const next = { ...prev };
+                                  delete next[key];
+                                  return next;
+                                })
+                              }
+                            >
+                              重置默认
+                            </button>
+                          )}
+                        </div>
                       )}
-                      <span style={{ fontWeight: 600, color: "var(--t1)", width: 150, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11 }} title={`${p.name} · ${m.name}`}>
-                        {p.name} · {m.name}
-                      </span>
-                      <span className="tag-mini" style={{ fontSize: 9, color: "var(--t3)", width: 82 }}>
-                        {m.fields.length} 字段
-                      </span>
-                      <span
-                        style={{
-                          flex: 1,
-                          minWidth: 0,
-                          fontFamily: "var(--font-mono, monospace)",
-                          fontSize: 10,
-                          color: "var(--accent)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                          background: "var(--bg-blue)",
-                          border: "1px solid #bfdbfe",
-                          padding: "2px 6px",
-                          borderRadius: 3,
-                        }}
-                        title={hexStr}
-                      >
-                        {hexStr || "—"}
-                      </span>
-                      <button
-                        className="quick-send-btn"
-                        style={{ height: 22, padding: "0 10px", fontSize: 10, flex: "none" }}
-                        onClick={() => {
-                          if (bytes.length) void sendBytes(bytes, "manual");
-                        }}
-                      >
-                        ▶ 发送
-                      </button>
-                      <button
-                        className="btn sm"
-                        style={{ height: 22, padding: "0 6px", fontSize: 10, flex: "none" }}
-                        onClick={() => {
-                          setSendMode("hex");
-                          setSendInput(hexStr);
-                        }}
-                      >
-                        填入
-                      </button>
                     </div>
                   );
                 })

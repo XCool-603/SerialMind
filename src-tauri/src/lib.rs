@@ -790,28 +790,6 @@ fn handle_http_stream<S: Read + Write>(
             let ws = lan.workspace_json.lock().unwrap_or_else(|e| e.into_inner()).clone();
             send_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", ws.as_bytes());
         }
-        ("POST", "/api/workspace") => {
-            let text = String::from_utf8_lossy(&body).to_string();
-            if serde_json::from_str::<serde_json::Value>(&text).is_err() {
-                send_http_response(&mut stream, 400, "Bad Request", "application/json", br#"{"ok":false,"error":"invalid json"}"#);
-                return;
-            }
-            let seq = {
-                if let Ok(mut g) = lan.workspace_json.lock() {
-                    if *g != text {
-                        *g = text.clone();
-                        lan.workspace_seq.fetch_add(1, Ordering::SeqCst) + 1
-                    } else {
-                        lan.workspace_seq.load(Ordering::SeqCst)
-                    }
-                } else {
-                    lan.workspace_seq.load(Ordering::SeqCst)
-                }
-            };
-            let _ = app.emit("lan://workspace-updated", text);
-            let resp = serde_json::json!({"ok": true, "workspaceSeq": seq}).to_string();
-            send_http_response(&mut stream, 200, "OK", "application/json", resp.as_bytes());
-        }
         ("GET", "/api/serial/ports") => match enum_ports_internal() {
             Ok(list) => {
                 let s = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());

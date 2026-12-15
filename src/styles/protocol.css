@@ -674,7 +674,7 @@
   cursor: help;
 }
 .c-fmore {
-  width: 52px !important;
+  width: 112px;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -905,7 +905,7 @@
   min-width: 84px;
 }
 .pdl-tr .c-fmore {
-  width: 108px;
+  width: 112px;
   flex: none;
   display: flex;
   align-items: center;
