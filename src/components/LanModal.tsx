@@ -68,6 +68,10 @@ export function LanModal() {
   const products = useStore((s) => s.products);
   const protocols = useStore((s) => s.protocols);
   const activeProductId = useStore((s) => s.activeProductId);
+  const isLanGuest = useStore((s) => s.isLanGuest);
+  const lanControlTarget = useStore((s) => s.lanControlTarget);
+  const setLanControlTarget = useStore((s) => s.setLanControlTarget);
+  const connected = useStore((s) => s.connection.connected);
 
   const inTauri = isTauri();
   const isHttpInsecure =
@@ -256,13 +260,27 @@ export function LanModal() {
               ) : (
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", fontSize: 11, color: "var(--t2)" }}>
                   <span>
-                    点击顶栏「打开串口」即可选择您电脑本地插的串口，协议解析直接沿用主机当前协议定义。
+                    默认仅控制您自己电脑的本地 COM 口（互不影响）；仅当需要控制主机上的串口时才切换调试主机。
                   </span>
-                  {hostHasPort && (
-                    <button className="btn sm" onClick={() => void handleConnectRemoteAttach()} title="仅当您需要远程旁路查看服务端电脑所插串口时使用">
-                      镜像主机串口 ({hostHasPort})
-                    </button>
-                  )}
+                  <div style={{ display: "flex", gap: 6 }}>
+                    {isLanGuest && (
+                      <button
+                        className="btn sm"
+                        disabled={connected}
+                        onClick={async () => {
+                          await setLanControlTarget(lanControlTarget === "host" ? "local" : "host");
+                          setOpen(false);
+                        }}
+                      >
+                        {lanControlTarget === "host" ? "切回控本机串口" : "选中调试主机串口列表"}
+                      </button>
+                    )}
+                    {hostHasPort && (
+                      <button className="btn sm" onClick={() => void handleConnectRemoteAttach()} title="直接镜像查看服务端电脑当前已打开的串口">
+                        镜像主机串口 ({hostHasPort})
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
             </div>

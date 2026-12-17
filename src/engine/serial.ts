@@ -53,6 +53,7 @@ let opened = false;
 export const MOCK_PORT = "__mock__";
 export const WEB_SERIAL_PORT = "__webserial__";
 export const LAN_ATTACH_PORT = "__attach__";
+export const LAN_HOST_PORT_PREFIX = "__host__:";
 let mockHandler: DataHandler | null = null;
 
 /* ---------------- TCP 目标记录 ---------------- */
@@ -176,7 +177,7 @@ let keepReading = false;
 
 export type DataHandler = (bytes: number[]) => void;
 
-export async function listPorts(): Promise<PortEntry[]> {
+export async function listPorts(includeLanHost = false): Promise<PortEntry[]> {
   const tcpEntries: PortEntry[] = loadTcpTargets().map((t) => ({
     name: t,
     detail: "TCP 串口服务器（局域网直连）",
@@ -188,7 +189,34 @@ export async function listPorts(): Promise<PortEntry[]> {
     return [...list, ...tcpEntries];
   }
 
-  // 浏览器 / 局域网网页端：始终以客户端本机串口（Web Serial）为主！
+  // 仅当用户显式选择「控调试主机」时，才去拉取调试主机上的 COM 口与共享串口
+  if (includeLanHost) {
+    const base = resolveLanApiBase();
+    if (base !== null) {
+      const [info, hostPorts] = await Promise.all([
+        fetchLanInfo(base),
+        fetch(`${base}/api/serial/ports`, { signal: AbortSignal.timeout(1500) })
+          .then(async (r) => (r.ok ? ((await r.json()) as { name: string; detail?: string }[]) : []))
+          .catch(() => []),
+      ]);
+      const out: PortEntry[] = [];
+      if (info?.connected && info.portName) {
+        out.push({
+          name: LAN_ATTACH_PORT,
+          detail: `镜像主机当前打开的串口 (${info.portName})`,
+        });
+      }
+      for (const hp of hostPorts) {
+        out.push({
+          name: `${LAN_HOST_PORT_PREFIX}${hp.name}`,
+          detail: hp.detail ? `调试主机 · ${hp.detail}` : "调试主机串口",
+        });
+      }
+      return [...out, ...tcpEntries];
+    }
+  }
+
+  // 默认模式：严格只控当前用户自己电脑的本机串口（Web Serial），绝不混入主机端口
   const webList: PortEntry[] = [
     {
       name: WEB_SERIAL_PORT,
@@ -244,7 +272,8 @@ async function connectLanRemote(
   onData: DataHandler,
   onClosed?: () => void,
 ): Promise<string> {
-  const path = opts.path || LAN_ATTACH_PORT;
+  const rawPath = opts.path || LAN_ATTACH_PORT;
+  const path = rawPath.startsWith(LAN_HOST_PORT_PREFIX) ? rawPath.slice(LAN_HOST_PORT_PREFIX.length) : rawPath;
   const resp = await fetch(`${base}/api/serial/open`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -378,14 +407,14 @@ export async function connectSerial(
     return name;
   }
 
-  // 非 Tauri（局域网浏览器 / Web 版）：仅当明确选择 tcp:// 或主机共享镜像时走远程，其余一律打开客户端本机串口（Web Serial）
-  if (path === LAN_ATTACH_PORT || path.startsWith("tcp://")) {
+  // 非 Tauri（局域网浏览器 / Web 版）：仅当明确切换「控调试主机」或选择 tcp:// 时走远程，其余一律打开客户端本机串口（Web Serial）
+  if (path === LAN_ATTACH_PORT || path.startsWith(LAN_HOST_PORT_PREFIX) || path.startsWith("tcp://")) {
     const lanBase = resolveLanApiBase();
     if (lanBase !== null && (await probeLanServer(lanBase))) {
       if (path.startsWith("tcp://")) saveTcpTarget(path);
       return await connectLanRemote(lanBase, opts, onData, onClosed);
     }
-    throw new Error("未检测到内置局域网服务，无法发起远程 TCP/共享串口连接");
+    throw new Error("未检测到局域网调试主机服务，无法连接主机串口");
   }
 
   if (!hasWebSerial()) {

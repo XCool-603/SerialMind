@@ -317,6 +317,9 @@ interface State {
   lanModalOpen: boolean;
   setLanModalOpen: (v: boolean) => void;
   isLanGuest: boolean;
+  lanHostHttpsPort: number;
+  lanControlTarget: "local" | "host";
+  setLanControlTarget: (t: "local" | "host") => Promise<void>;
   exportBundleJson: (scope: ExportScope, protocolId?: string) => string;
   importBundleJson: (
     raw: string,
@@ -658,6 +661,33 @@ export const useStore = create<State>((set, get) => {
     lanModalOpen: false,
     setLanModalOpen: (v) => set({ lanModalOpen: v }),
     isLanGuest: false,
+    lanHostHttpsPort: 8443,
+    lanControlTarget: "local",
+    setLanControlTarget: async (t) => {
+      const s = get();
+      if (s.connection.connected) {
+        set({ serialMsg: "请先断开当前串口再切换控制对象" });
+        return;
+      }
+      set({ lanControlTarget: t });
+      const ports = await serialApi.listPorts(t === "host");
+      const preferred =
+        t === "host"
+          ? ports[0]?.name ?? ""
+          : ports.find((p) => p.name.startsWith("WebSerial-"))?.name ?? serialApi.WEB_SERIAL_PORT;
+      set((st) => ({
+        availablePorts: ports,
+        connection: { ...st.connection, port: preferred },
+        serialMsg:
+          t === "host"
+            ? ports.length
+              ? `已切换「调试主机」模式：发现 ${ports.length} 个主机/网络端口`
+              : "已切换「调试主机」模式，但未检测到主机串口"
+            : serialApi.hasWebSerial()
+              ? "已切换「本机串口」模式：点打开串口选择自己电脑的 COM 口"
+              : "已切换「本机串口」模式：需 HTTPS 地址解锁本机 Web Serial",
+      }));
+    },
 
     aiOpen: typeof window !== "undefined" && new URLSearchParams(window.location.search).get("ai") === "1",
     toggleAi: () => set((s) => ({ aiOpen: !s.aiOpen })),
@@ -825,7 +855,10 @@ export const useStore = create<State>((set, get) => {
           } else {
             const info = await serialApi.fetchLanInfo("");
             if (info) {
-              set({ isLanGuest: true });
+              set({
+                isLanGuest: true,
+                lanHostHttpsPort: info.httpsRunning && info.httpsPort ? info.httpsPort : 8443,
+              });
               if (info.hasWorkspace) {
                 await get().pullWorkspaceFromLan("", "replace", {
                   skipLanSync: true,
@@ -851,15 +884,18 @@ export const useStore = create<State>((set, get) => {
 
     refreshPorts: async () => {
       try {
-        const ports = await serialApi.listPorts();
+        const useHost = !serialApi.isTauri() && get().lanControlTarget === "host";
+        const ports = await serialApi.listPorts(useHost);
         const realCount = ports.filter((p) => p.name !== serialApi.WEB_SERIAL_PORT).length;
         set({
           availablePorts: ports,
           serialMsg: serialApi.isTauri()
             ? (realCount ? `发现 ${realCount} 个串口：${ports.map((p) => p.name).join(" / ")}` : "未发现可用串口")
-            : serialApi.hasWebSerial()
-              ? (realCount ? `本机已授权 ${realCount} 个串口，点「打开串口」选择本机 COM 口` : "点「打开串口」从浏览器选择本机 COM 口")
-              : "当前为非 HTTPS 局域网网页，点「局域网」或切换 https:// 地址以启用本机串口",
+            : useHost
+              ? (realCount ? `调试主机共有 ${realCount} 个可选串口` : "调试主机未发现可用串口")
+              : serialApi.hasWebSerial()
+                ? (realCount ? `本机已授权 ${realCount} 个串口，点「打开串口」选择自己电脑的 COM 口` : "点「打开串口」从浏览器选择本机 COM 口")
+                : "当前为非 HTTPS 网页无法读本机串口：点顶栏「切 HTTPS」或选择「调试主机」",
         });
       } catch (e) {
         set({ serialMsg: `枚举串口失败：${(e as Error).message}` });

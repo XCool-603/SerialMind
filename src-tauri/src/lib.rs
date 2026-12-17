@@ -107,7 +107,7 @@ impl LanShared {
 /// 串口/TCP 写句柄与读线程状态（跨桌面端口、TCP 透传及局域网代理共享）
 struct SerialState {
     transport: Arc<Mutex<Option<ActiveTransport>>>,
-    alive: Mutex<Option<Arc<AtomicBool>>>,
+    alive: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     port_name: Arc<Mutex<String>>,
     lan: Arc<LanShared>,
 }
@@ -116,7 +116,7 @@ impl Default for SerialState {
     fn default() -> Self {
         Self {
             transport: Arc::new(Mutex::new(None)),
-            alive: Mutex::new(None),
+            alive: Arc::new(Mutex::new(None)),
             port_name: Arc::new(Mutex::new(String::new())),
             lan: Arc::new(LanShared::default()),
         }
@@ -1061,7 +1061,7 @@ fn lan_start(
 
     let app_c = app.clone();
     let tr_c = state.transport.clone();
-    let al_c = Arc::new(Mutex::new(None::<Arc<AtomicBool>>));
+    let al_c = state.alive.clone();
     let pn_c = state.port_name.clone();
     let lan_c = state.lan.clone();
     std::thread::spawn(move || {
@@ -1108,7 +1108,7 @@ fn lan_start(
 
         let app_s = app.clone();
         let tr_s = state.transport.clone();
-        let al_s = Arc::new(Mutex::new(None::<Arc<AtomicBool>>));
+        let al_s = state.alive.clone();
         let pn_s = state.port_name.clone();
         let lan_s = state.lan.clone();
         std::thread::spawn(move || {

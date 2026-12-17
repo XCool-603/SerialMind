@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useStore, type ViewKey } from "../engine/store";
 import { getStorageError, getStorageMode } from "../engine/db";
+import { hasWebSerial, isTauri, LAN_HOST_PORT_PREFIX } from "../engine/serial";
 import { HelpModal } from "./HelpModal";
 import { ImportExportModal } from "./ImportExportModal";
 import { LanModal } from "./LanModal";
@@ -27,7 +28,18 @@ export function TopBar() {
     disconnectPort,
     setSerialParam,
     health,
+    isLanGuest,
+    lanControlTarget,
+    setLanControlTarget,
+    lanHostHttpsPort,
   } = useStore();
+  const inTauri = isTauri();
+  const needHttpsForLocal =
+    !inTauri &&
+    lanControlTarget === "local" &&
+    !hasWebSerial() &&
+    typeof window !== "undefined" &&
+    !window.isSecureContext;
 
   const hs = healthState(health);
   const [productMenu, setProductMenu] = useState(false);
@@ -143,9 +155,42 @@ export function TopBar() {
 
       {/* 串口直接控制栏（SSCom 直观体验：端口 + 波特率 + 一键开关 + 参数） */}
       <div className="topbar-serial">
+        {!inTauri && isLanGuest && (
+          <div
+            style={{
+              display: "inline-flex",
+              gap: 2,
+              background: "var(--bg-panel-2)",
+              border: "1px solid var(--line-2)",
+              borderRadius: 6,
+              padding: 2,
+              flexShrink: 0,
+            }}
+            title="默认仅控您当前电脑的本机串口；如需操作主机硬件请显式切换到「调试主机」"
+          >
+            <button
+              type="button"
+              disabled={connection.connected}
+              className={lanControlTarget === "local" ? "chip active" : "chip"}
+              style={{ height: 22, fontSize: 10, padding: "0 6px" }}
+              onClick={() => void setLanControlTarget("local")}
+            >
+              控本机
+            </button>
+            <button
+              type="button"
+              disabled={connection.connected}
+              className={lanControlTarget === "host" ? "chip active" : "chip"}
+              style={{ height: 22, fontSize: 10, padding: "0 6px" }}
+              onClick={() => void setLanControlTarget("host")}
+            >
+              控主机
+            </button>
+          </div>
+        )}
         <select
           className="cell-select"
-          style={{ height: 28, fontSize: 11, background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 6, padding: "0 6px", fontWeight: 600, width: 146, flexShrink: 0 }}
+          style={{ height: 28, fontSize: 11, background: "var(--bg-panel-2)", border: "1px solid var(--line-2)", color: "var(--t1)", borderRadius: 6, padding: "0 6px", fontWeight: 600, width: 152, flexShrink: 0 }}
           value={connection.port}
           onFocus={() => void refreshPorts()}
           onChange={(e) => {
@@ -156,25 +201,59 @@ export function TopBar() {
             setSerialParam({ port: e.target.value });
           }}
           disabled={connection.connected}
-          title="选择串口设备 / TCP 串口 / 局域网共享串口"
+          title={
+            lanControlTarget === "host" && !inTauri
+              ? "已切换到「调试主机」模式：下列为主机端串口与网络透传"
+              : "选择串口设备（默认只列您自己电脑的串口）"
+          }
         >
           {availablePorts.length === 0 && <option value="">未检测到串口</option>}
           {connection.port && connection.port !== "__mock__" && !availablePorts.some((p) => p.name === connection.port) && (
-            <option value={connection.port}>{connection.port} (上次)</option>
+            <option value={connection.port}>
+              {connection.port.startsWith(LAN_HOST_PORT_PREFIX)
+                ? `调试主机 ${connection.port.slice(LAN_HOST_PORT_PREFIX.length)} (上次)`
+                : `${connection.port} (上次)`}
+            </option>
           )}
           {availablePorts.map((p) => (
             <option key={p.name} value={p.name}>
               {p.name === "__webserial__"
                 ? "本机串口 (浏览器选 COM)"
                 : p.name === "__attach__"
-                  ? "远程主机共享串口"
-                  : p.name}{" "}
+                  ? "镜像主机当前串口"
+                  : p.name.startsWith(LAN_HOST_PORT_PREFIX)
+                    ? `调试主机 ${p.name.slice(LAN_HOST_PORT_PREFIX.length)}`
+                    : p.name}{" "}
               {p.detail ? `(${p.detail})` : ""}
             </option>
           ))}
           <option value="__mock__">模拟设备 (回环测试)</option>
-          <option value="__lan_config__">+ 局域网 / TCP 连接…</option>
+          <option value="__lan_config__">+ 局域网 / 调试主机 / TCP…</option>
         </select>
+
+        {needHttpsForLocal && (
+          <button
+            type="button"
+            className="btn sm"
+            style={{
+              height: 28,
+              padding: "0 8px",
+              fontSize: 10,
+              background: "#fffbeb",
+              borderColor: "#f59e0b",
+              color: "#b45309",
+              fontWeight: 600,
+              whiteSpace: "nowrap",
+              flexShrink: 0,
+            }}
+            title={`当前为 HTTP 页面，浏览器禁止访问本机串口；点此直接切换到 https://${window.location.hostname}:${lanHostHttpsPort}`}
+            onClick={() => {
+              window.location.href = `https://${window.location.hostname}:${lanHostHttpsPort}${window.location.hash || ""}`;
+            }}
+          >
+            切 HTTPS 选本机串口
+          </button>
+        )}
 
         <button
           className="icon-btn"
@@ -926,8 +1005,10 @@ export function StatusBar() {
           : connection.port === "__webserial__"
             ? "本机串口"
             : connection.port === "__attach__"
-              ? "远程主机串口"
-              : connection.port || "未选择串口"}{" "}
+              ? "调试主机串口"
+              : connection.port.startsWith(LAN_HOST_PORT_PREFIX)
+                ? `调试主机 ${connection.port.slice(LAN_HOST_PORT_PREFIX.length)}`
+                : connection.port || "未选择串口"}{" "}
         {connection.connected ? "已连接" : "未连接"}
         {connection.port ? ` · ${connection.baud} ${connection.frame}` : ""}
       </span>
